@@ -165,6 +165,9 @@ def fuse_pair(base: Mesh, insert: Mesh, gap: float = 1.0, progress=lambda text: 
     vertices; 0 means the scans did not meet and were only combined)."""
     if base.n_faces == 0 or insert.n_faces == 0:
         return merge_meshes([base, insert]), 0
+    original_edges = [m.vertices[np.concatenate(lps)] for m in (base, insert)
+                      for lps in [boundary_loops(m.faces)] if lps]
+    original_edges = np.vstack(original_edges) if original_edges else np.zeros((0, 3))
     if not boundary_loops(insert.faces):
         # a closed part (e.g. a crown): open it where it meets the base first, then join as usual
         progress("Cutting the closed part where it meets the model")
@@ -214,7 +217,7 @@ def fuse_pair(base: Mesh, insert: Mesh, gap: float = 1.0, progress=lambda text: 
     progress("Closing the seam")
     out = _close_seam_notches(out, trimmed.n_vertices, gap)
     seam_ids = np.unique(np.array(extra_faces, dtype=np.int64).ravel())
-    out = _repair_seam(out, out.vertices[seam_ids[seam_ids < out.n_vertices]])
+    out = _repair_seam(out, out.vertices[seam_ids[seam_ids < out.n_vertices]], keep_pts=original_edges)
     return out, joined
 
 
@@ -370,7 +373,7 @@ def _join(a: Mesh, b: Mesh, gap: float, region=None):
 
 
 def _repair_seam(mesh: Mesh, seam_pts: np.ndarray, radius: float = 5.0, max_hole: float = 4.0,
-                 rounds: int = 10) -> Mesh:
+                 rounds: int = 10, keep_pts: np.ndarray | None = None) -> Mesh:
     """Clean the seam after joining: repeated / zero-area triangles and triangles on edges shared by
     more than two triangles are removed near the seam, then the small holes near it are filled.
     Repeated until nothing changes; the rest of the model is not touched."""
@@ -379,6 +382,7 @@ def _repair_seam(mesh: Mesh, seam_pts: np.ndarray, radius: float = 5.0, max_hole
     if len(seam_pts) == 0:
         return mesh
     tree = cKDTree(seam_pts)
+    keep_tree = cKDTree(keep_pts) if keep_pts is not None and len(keep_pts) else None
     for _ in range(rounds):
         v, f = mesh.vertices, mesh.faces
         near = tree.query(v[f].mean(1), distance_upper_bound=radius)[0] < np.inf
@@ -410,6 +414,8 @@ def _repair_seam(mesh: Mesh, seam_pts: np.ndarray, radius: float = 5.0, max_hole
         v, f, c = mesh.vertices, mesh.faces, mesh.colors
         new_v, new_f, new_c = [v], [f], [c] if c is not None else None
         for lp in boundary_loops(f):
+            if keep_tree is not None and (keep_tree.query(v[lp])[0] < 1e-5).mean() >= 0.8:
+                continue  # an opening the models had before (scan edge, screw channel): keep it
             dist = tree.query(v[lp])[0]
             size = loop_size(v, lp)
             along_seam = dist.max() <= radius and size <= 15.0  # made by the joining / clean-up
