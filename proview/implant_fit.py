@@ -322,7 +322,7 @@ class ScanSite:
     body_tris: np.ndarray | None = None  # triangles of the scan body (world), for display
 
 
-def search_cylinder(cen, fn, areas, click, r_range=(1.0, 3.6), inward=False):
+def search_cylinder(cen, fn, areas, click, r_range=(1.0, 3.6), inward=False, concave=None):
     """Cylinder through the clicked point found by trying every axis direction (perpendicular to
     the surface at the click) and every radius: the one most surface lies on, with the surface
     facing away from (or, for a hole, towards) the axis. Independent of how the triangles are
@@ -359,7 +359,13 @@ def search_cylinder(cen, fn, areas, click, r_range=(1.0, 3.6), inward=False):
                 rad = np.linalg.norm(q, axis=2)
                 on = np.abs(rad - radii[:, None]) < 0.08
                 rdir = q / (rad[..., None] + 1e-12)
-                facing = np.abs(np.einsum("rij,ij->ri", rdir, Nw_perp)) > 0.85
+                dots = np.einsum("rij,ij->ri", rdir, Nw_perp)
+                if concave is None:  # normals may point either way (scans stored inside-out)
+                    facing = np.abs(dots) > 0.85
+                elif concave:  # a hole: the wall faces its axis
+                    facing = dots < -0.85
+                else:  # a post: the wall faces away from its axis
+                    facing = dots > 0.85
                 score = ((on & facing) * Aw[None, :]).sum(1)
                 k = int(np.argmax(score))
                 if best is None or score[k] > best[0]:

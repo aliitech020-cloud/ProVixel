@@ -506,7 +506,17 @@ def close_channel(mesh: Mesh, ch: "Channel", towards, rim: float = 0.8, clearanc
     rel = cen - end
     h = rel @ axis
     dist = np.linalg.norm(rel - np.outer(h, axis), axis=1)
-    sel = (dist < ch.radius + rim) & (h > -0.6) & (h < 2.5) & (np.linalg.norm(rel, axis=1) < ch.radius + rim + 3)
+    fn = mesh.face_normals()
+    own_wall = ch.wall if len(ch.wall) == mesh.n_faces else np.zeros(mesh.n_faces, bool)
+    # the rim: surface lying across the opening (not the side wall of a wider hole next to it)
+    sel = (dist < ch.radius + rim) & (h > -0.6) & (h < 2.5) & (np.linalg.norm(rel, axis=1) < ch.radius + rim + 3) & \
+        ((np.abs(fn @ axis) > 0.5) | (own_wall & (h > -0.6)))
+    other_open = channel_openings(mesh, ch)[1 if top else 0]
+    if not other_open:
+        # blind channel: closing its only opening would seal a hollow inside; fill it all instead
+        length = ch.h1 - ch.h0
+        inside = (dist < ch.radius + 0.3) & (h <= 0.0) & (h >= -length - 0.6)
+        sel |= inside | own_wall
     if not sel.any():
         return mesh, False
     out, n = fill_in_selection(mesh, sel, clearance)
@@ -525,3 +535,46 @@ def channel_openings(mesh: Mesh, ch: "Channel") -> tuple[bool, bool]:
         covered = ((lat < 0.7 * ch.radius) & (h > 0.05) & (h < 2.5)).any()
         res.append(not covered)
     return res[0], res[1]
+
+
+def channel_at(mesh: Mesh, point) -> "Channel | None":
+    """The round hole whose wall was clicked: radius and axis at the click, then the wall followed
+    up and down along the axis as far as it keeps that radius (its upper and lower boundary). In a
+    stepped hole (e.g. a ti-base seat with the screw channel above it) only the clicked part."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    from .implant_fit import search_cylinder
+
+    point = np.asarray(point, float)
+    fn = mesh.face_normals() * _outward_sign(mesh)
+    cen = mesh.face_centroids()
+    tri = mesh.vertices[mesh.faces]
+    area = np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1) / 2
+    near = np.flatnonzero(np.linalg.norm(cen - point, axis=1) < 15.0)
+    found = search_cylinder(cen[near], fn[near], area[near], point, r_range=(0.5, 3.6), concave=True)
+    if found is None:
+        return None
+    axis, c0, r = found[0], found[1], found[2]
+    rel = cen - c0
+    h = rel @ axis
+    lat = rel - np.outer(h, axis)
+    dist = np.linalg.norm(lat, axis=1)
+    toward = -np.einsum("ij,ij->i", lat / (dist[:, None] + 1e-12), fn)
+    wall = (np.abs(dist - r) < 0.25) & (np.abs(fn @ axis) < 0.4) & (toward > 0.5) & \
+        (np.linalg.norm(cen - point, axis=1) < 15.0)
+    if wall.sum() < 10:
+        return None  # not a hole (the surface there is not concave around an axis)
+    # the connected wall around the click
+    ids = np.flatnonzero(wall)
+    f = mesh.faces[ids]
+    rows = np.repeat(np.arange(len(ids)), 3)
+    m = coo_matrix((np.ones(len(rows)), (rows, f.ravel())), shape=(len(ids), mesh.n_vertices)).tocsr()
+    adj = m @ m.T
+    _, lab = connected_components(adj, directed=False)
+    seed = int(np.argmin(np.linalg.norm(cen[ids] - point, axis=1)))
+    keep = ids[lab == lab[seed]]
+    wall = np.zeros(mesh.n_faces, bool)
+    wall[keep] = True
+    hw = cen[wall] @ axis
+    return Channel(axis, c0, float(np.median(dist[wall])), float(hw.min()), float(hw.max()), wall)

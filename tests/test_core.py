@@ -615,3 +615,39 @@ def test_find_and_close_screw_channel():
     assert np.unique(e, axis=0, return_counts=True)[1].max() == 2  # manifold
     left = find_channels(closed)
     assert all(sum(channel_openings(closed, c)) == 1 for c in left)  # only the bottom stays open
+
+
+def test_pick_hole_and_fill_blind_channel():
+    """Clicking a hole wall finds that hole's ends (a stepped hole: only the clicked part); closing a
+    channel open at one end fills it solid and leaves the wider seat below untouched."""
+    from proview.model_builder import boundary_loops, signed_volume
+    from proview.repair import channel_at, channel_openings, close_channel
+
+    nt = 64
+    th = np.linspace(0, 2 * np.pi, nt, endpoint=False)
+    corners = [(1.85, 0), (3.2, 0), (3.4, 3), (3.1, 6), (2, 7), (1.15, 7), (1.15, 3), (1.85, 3), (1.85, 0)]
+    prof = []
+    for (r0, z0), (r1, z1) in zip(corners[:-1], corners[1:]):
+        k = max(1, int(np.hypot(r1 - r0, z1 - z0) / 0.2))
+        prof += [(r0 + (r1 - r0) * t, z0 + (z1 - z0) * t) for t in np.linspace(0, 1, k, endpoint=False)]
+    V = np.vstack([np.column_stack([r * np.cos(th), r * np.sin(th), np.full(nt, z)]) for r, z in prof])
+    n = len(prof)
+    F = []
+    for k in range(n):
+        for i in range(nt):
+            a, b = k * nt + i, k * nt + (i + 1) % nt
+            a2, b2 = ((k + 1) % n) * nt + i, ((k + 1) % n) * nt + (i + 1) % nt
+            F += [(a, b, a2), (b, b2, a2)]
+    crown = Mesh(V, np.array(F))
+    if signed_volume(crown.vertices, crown.faces) < 0:
+        crown = Mesh(V, np.array(F)[:, ::-1])
+    ch = channel_at(crown, [1.15, 0, 5.0])
+    assert abs(2 * ch.radius - 2.3) < 0.1 and abs((ch.h1 - ch.h0) - 3.95) < 0.3
+    m1, ok = close_channel(crown, ch, [0, 0, 60])
+    assert ok and not boundary_loops(m1.faces)
+    ch2 = channel_at(m1, [1.15, 0, 4.0])
+    assert sum(channel_openings(m1, ch2)) == 1
+    m2, ok = close_channel(m1, ch2, [0, 0, -60])
+    assert ok and not boundary_loops(m2.faces) and m2.connected_components()[0] == 1
+    seat = channel_at(m2, [1.85, 0, 1.5])
+    assert seat is not None and abs(2 * seat.radius - 3.7) < 0.1

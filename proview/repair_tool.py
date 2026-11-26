@@ -548,10 +548,18 @@ class RepairPanel(QWidget):
         # ---------------- screw holes
         sh = QGroupBox("Screw holes")
         sl = QVBoxLayout(sh)
-        b = QPushButton("Find screw holes")
+        row2 = QHBoxLayout()
+        self.pick_hole_btn = QPushButton("Pick a hole (click its wall)")
+        self.pick_hole_btn.setCheckable(True)
+        self.pick_hole_btn.setToolTip("Click on the inner wall of a hole: it is measured and followed up and down "
+                                      "to its ends (shown in red)")
+        self.pick_hole_btn.toggled.connect(lambda on: self._pick_hole_mode(on))
+        row2.addWidget(self.pick_hole_btn)
+        b = QPushButton("Find all")
         b.setToolTip("Finds round channels (screw access holes) in the selected model")
         b.clicked.connect(lambda _=False: self.find_screw_holes())
-        sl.addWidget(b)
+        row2.addWidget(b)
+        sl.addLayout(row2)
         self.screw_list = QListWidget()
         self.screw_list.setMaximumHeight(120)
         self.screw_list.currentRowChanged.connect(lambda r: self._show_screw_hole(r))
@@ -680,6 +688,67 @@ class RepairPanel(QWidget):
         self.result_lbl.setText(f"{n} screw hole(s) found." if n else "No open screw hole found.")
         if n:
             self.screw_list.setCurrentRow(0)
+
+    def _pick_hole_mode(self, on):
+        viewer = self.sculpt.viewer
+        if on:
+            panel = self
+
+            class _Pick:
+                def on_press(self, x, y, ctrl, shift, rep):
+                    from .selection import pick_mesh
+
+                    best = None
+                    for m in viewer.models:
+                        if not m.visible:
+                            continue
+                        h = pick_mesh(viewer.ren, x, y, m.world_geometry()[0], m.mesh.faces)
+                        if h is not None and (best is None or h[0] < best[0]):
+                            best = (h[0], h[1], m)
+                    if best is None:
+                        return False
+                    panel._hole_clicked(best[2], best[1])
+                    return True
+
+                def on_move(self, *a):
+                    return False
+
+                def on_release(self, *a):
+                    return False
+
+                def on_wheel(self, *a):
+                    return False
+
+            self._prev_tool = viewer.style.tool
+            viewer.style.tool = _Pick()
+            self.status("Click on the inner wall of the hole")
+        else:
+            viewer.style.tool = getattr(self, "_prev_tool", None)
+
+    def _hole_clicked(self, model, point_world):
+        from .repair import channel_at, channel_openings
+
+        self.pick_hole_btn.setChecked(False)
+        inv = np.linalg.inv(model.matrix)
+        p = inv[:3, :3] @ np.asarray(point_world, float) + inv[:3, 3]
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            ch = channel_at(model.mesh, p)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if ch is None:
+            self.status("No round hole there: click on the inner wall of the hole.")
+            self.result_lbl.setText("No round hole found at the click.")
+            return
+        top, bottom = channel_openings(model.mesh, ch)
+        ends = "through" if top and bottom else ("at one end" if top or bottom else "closed")
+        self.screw_holes.insert(0, (model, ch))
+        self.screw_list.insertItem(0, f"Picked:  Ø {2 * ch.radius:.1f} mm  ·  {ch.h1 - ch.h0:.1f} mm long  ·  "
+                                      f"open {ends}")
+        self.screw_list.setCurrentRow(0)
+        self._show_screw_hole(0)
+        self.result_lbl.setText(f"Hole picked: Ø {2 * ch.radius:.2f} mm, {ch.h1 - ch.h0:.1f} mm long (red). "
+                                "Turn the side to close towards you and press Close.")
 
     def _show_screw_hole(self, row):
         if not (0 <= row < len(self.screw_holes)):
