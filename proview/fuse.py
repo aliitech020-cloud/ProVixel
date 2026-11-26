@@ -213,6 +213,8 @@ def fuse_pair(base: Mesh, insert: Mesh, gap: float = 1.0, progress=lambda text: 
 
     progress("Closing the seam")
     out = _close_seam_notches(out, trimmed.n_vertices, gap)
+    seam_ids = np.unique(np.array(extra_faces, dtype=np.int64).ravel())
+    out = _repair_seam(out, out.vertices[seam_ids[seam_ids < out.n_vertices]])
     return out, joined
 
 
@@ -365,6 +367,66 @@ def _join(a: Mesh, b: Mesh, gap: float, region=None):
                     faces += short
                     joined += len(part)
     return joined, faces
+
+
+def _repair_seam(mesh: Mesh, seam_pts: np.ndarray, radius: float = 5.0, max_hole: float = 4.0,
+                 rounds: int = 10) -> Mesh:
+    """Clean the seam after joining: repeated / zero-area triangles and triangles on edges shared by
+    more than two triangles are removed near the seam, then the small holes near it are filled.
+    Repeated until nothing changes; the rest of the model is not touched."""
+    from .repair import fill_hole, loop_size
+
+    if len(seam_pts) == 0:
+        return mesh
+    tree = cKDTree(seam_pts)
+    for _ in range(rounds):
+        v, f = mesh.vertices, mesh.faces
+        near = tree.query(v[f].mean(1), distance_upper_bound=radius)[0] < np.inf
+        tri = v[f]
+        area = np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1) / 2
+        keep = (area > 1e-8) & (f[:, 0] != f[:, 1]) & (f[:, 1] != f[:, 2]) & (f[:, 2] != f[:, 0])
+        _, first = np.unique(np.sort(f, 1), axis=0, return_index=True)
+        dup = np.ones(len(f), bool)
+        dup[first] = False
+        keep &= ~dup
+        e = np.sort(np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]]), 1)
+        _, inv, cnt = np.unique(e, axis=0, return_inverse=True, return_counts=True)
+        bad = (cnt[inv.ravel()] > 2).reshape(3, -1).any(0) & near
+        # points where holes touch (more than two open edges at one vertex) are bad too
+        once = cnt[inv.ravel()] == 1
+        ev = np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]])[once]
+        nb = np.bincount(ev.ravel(), minlength=len(v))
+        bad |= (nb[f] > 2).any(1) & near
+        if bad.any():  # take a clean area around the defects (two rings), refilled below
+            for _ in range(2):
+                vb = np.zeros(len(v), bool)
+                vb[f[bad].ravel()] = True
+                bad |= vb[f].any(1) & near
+        keep &= ~bad
+        changed = not keep.all()
+        if changed:
+            mesh = remove_dangling_faces(mesh.keep_faces(keep))
+        # small holes near the seam
+        v, f, c = mesh.vertices, mesh.faces, mesh.colors
+        new_v, new_f, new_c = [v], [f], [c] if c is not None else None
+        for lp in boundary_loops(f):
+            dist = tree.query(v[lp])[0]
+            size = loop_size(v, lp)
+            along_seam = dist.max() <= radius and size <= 15.0  # made by the joining / clean-up
+            if not along_seam and (size > max_hole or dist.min() > radius):
+                continue
+            nv, nf, nc = fill_hole(np.vstack(new_v), np.vstack(new_f), lp,
+                                   None if c is None else np.vstack(new_c))
+            new_v.append(nv)
+            new_f.append(nf)
+            if new_c is not None:
+                new_c.append(nc)
+        if len(new_f) > 1:
+            mesh = Mesh(np.vstack(new_v), np.vstack(new_f), np.vstack(new_c) if new_c is not None else None)
+            changed = True
+        if not changed:
+            break
+    return _drop_small_pieces(mesh)
 
 
 def _close_seam_notches(mesh: Mesh, n_a: int, gap: float) -> Mesh:
