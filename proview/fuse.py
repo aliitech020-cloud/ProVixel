@@ -113,12 +113,65 @@ def _runs(mask: np.ndarray, closed: bool) -> list[tuple[int, int]]:
     return out
 
 
+def _side(points, surf: Mesh, cen=None, fn=None):
+    """(signed distance to the nearest triangle centre along its normal, distance, that normal)."""
+    cen = surf.face_centroids() if cen is None else cen
+    fn = surf.face_normals() if fn is None else fn
+    d, i = cKDTree(cen).query(points)
+    return np.einsum("ij,ij->i", points - cen[i], fn[i]), d, fn[i]
+
+
+def _open_closed_part(base: Mesh, part: Mesh, contact: float = 1.0):
+    """Union preparation for a closed part (crown, pontic) on a model or scan.
+
+    Removed from the part: what lies under the model's surface, and its inner surface that sits on
+    the preparation (the intaglio: near the model and facing it). Removed from the model: what lies
+    inside the part, and the preparation surface under the intaglio. The two cuts leave facing edges
+    along the line where the part meets the model, which are then joined."""
+    from .model_builder import signed_volume
+
+    if signed_volume(part.vertices, part.faces) < 0:  # make the part face outwards
+        part = Mesh(part.vertices, part.faces[:, ::-1], part.colors)
+    pc, pn = part.face_centroids(), part.face_normals()
+    tri = part.vertices[part.faces]
+    p_area = np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1) / 2
+    bc, bn = base.face_centroids(), base.face_normals()
+    # which side of the model is "outside": where most of the part is
+    s_p, d_p, n_bp = _side(pc, base, bc, bn)
+    far = d_p > 0.5
+    out = 1.0 if p_area[far & (s_p > 0)].sum() >= p_area[far & (s_p < 0)].sum() else -1.0
+    s_p, n_bp = s_p * out, n_bp * out
+    cut_part = (s_p < 0.02) | ((d_p < contact) & (np.einsum("ij,ij->i", pn, n_bp) < -0.5))
+    # the model: inside the part, or the preparation facing the part's inner surface
+    lo, hi = part.vertices.min(0) - 1.5, part.vertices.max(0) + 1.5
+    near_b = np.all((bc >= lo) & (bc <= hi), axis=1)
+    cut_base = np.zeros(base.n_faces, bool)
+    if near_b.any():
+        s_b, d_b, n_pb = _side(bc[near_b], part, pc, pn)
+        facing = (d_b < contact) & (np.einsum("ij,ij->i", bn[near_b] * out, n_pb) < -0.5)
+        cut_base[np.flatnonzero(near_b)] = (s_b < 0.02) | facing
+    part2 = part.remove_faces(cut_part)
+    base2 = base.remove_faces(cut_base)
+    if part2.n_faces:
+        part2 = _drop_small_pieces(remove_dangling_faces(part2))
+    if base2.n_faces:
+        base2 = _drop_small_pieces(remove_dangling_faces(base2))
+    return base2, part2
+
+
 def fuse_pair(base: Mesh, insert: Mesh, gap: float = 1.0, progress=lambda text: None,
               region=None, trim: bool = True) -> tuple[Mesh, int]:
     """Fuse ``insert`` into ``base`` (both in the same space). Returns (mesh, joined edge length in
     vertices; 0 means the scans did not meet and were only combined)."""
     if base.n_faces == 0 or insert.n_faces == 0:
         return merge_meshes([base, insert]), 0
+    if not boundary_loops(insert.faces):
+        # a closed part (e.g. a crown): open it where it meets the base first, then join as usual
+        progress("Cutting the closed part where it meets the model")
+        base, insert = _open_closed_part(base, insert)
+        if insert.n_faces == 0:
+            return base, 0
+        trim = False
     bv = insert.vertices
     # dense samples of the insert surface, and how far each is from the insert's open edge
     samples = np.vstack([bv, insert.face_centroids()])
@@ -281,7 +334,8 @@ def _join(a: Mesh, b: Mesh, gap: float, region=None):
             k0 = int(np.floor(par[0])) % n
             P = np.roll(P_full, -k0)
             qp = _monotone((par - k0) % n, n)
-            if qp[-1] - qp[0] < n:
+            if qp[-1] - qp[0] < n + 6:  # a little overshoot from jitter at the start is fine
+                qp = np.minimum(qp, qp[0] + n - 1e-3)
                 P_ext = np.append(P, P[0])
                 Q_ext = np.append(Q, Q[0])
                 qp_ext = np.append(qp, qp[0] + n)

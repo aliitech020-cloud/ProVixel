@@ -523,3 +523,39 @@ def test_implant_library_and_identification(tmp_path):
     meas = measure(site, platform, axis, occlusal=[0, 0, 1])
     assert abs(meas.angulation - 8) < 0.5
     assert suggest(meas, Rules(), matches[0].entry).kind.startswith("Straight")
+
+
+def test_fuse_closed_crown_on_scan():
+    """A closed part (pontic / crown) fused with a scan becomes one surface without a gap around it."""
+    from scipy.spatial import Delaunay
+
+    from proview.fuse import fuse_meshes
+    from proview.model_builder import boundary_loops, signed_volume
+
+    g = np.arange(-8, 8.01, 0.3)
+    X, Y = np.meshgrid(g, g)
+    P = np.column_stack([X.ravel(), Y.ravel()])
+    t = Delaunay(P).simplices
+    gum = Mesh(np.column_stack([P, 0.3 * np.sin(P[:, 0] / 4)]), t)
+    if gum.face_normals()[:, 2].mean() < 0:
+        gum = Mesh(gum.vertices, t[:, ::-1])
+    # closed dome sunk 0.3 mm into the gum
+    th = np.linspace(0, 2 * np.pi, 72, endpoint=False)
+    prof = [(2.5, -0.3), (2.9, 1.0), (3.2, 2.5), (2.9, 4.0), (2.5, 5.5), (1.2, 5.9)]
+    rings = [np.column_stack([r * np.cos(th), r * np.sin(th), np.full(72, z)]) for r, z in prof]
+    V = np.vstack(rings + [[[0, 0, -0.3]], [[0, 0, 6.0]]])
+    F = []
+    for k in range(len(prof) - 1):
+        for i in range(72):
+            a, b = k * 72 + i, k * 72 + (i + 1) % 72
+            F += [(a, b, a + 72), (b, b + 72, a + 72)]
+    c0, c1 = len(V) - 2, len(V) - 1
+    for i in range(72):
+        F += [(c0, (i + 1) % 72, i), (c1, (len(prof) - 1) * 72 + i, (len(prof) - 1) * 72 + (i + 1) % 72)]
+    pontic = Mesh(V, np.array(F))
+    if signed_volume(pontic.vertices, pontic.faces) < 0:
+        pontic = Mesh(V, np.array(F)[:, ::-1])
+    out, joined = fuse_meshes([gum, pontic], gap=1.0)
+    assert joined == 1
+    assert out.connected_components()[0] == 1
+    assert len(boundary_loops(out.faces)) == 1  # only the scan's own outer edge
