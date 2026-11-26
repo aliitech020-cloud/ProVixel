@@ -580,3 +580,38 @@ def test_fill_only_inside_selection():
     sel = np.hypot(scan.face_centroids()[:, 0] - 4, scan.face_centroids()[:, 1]) < 2.0
     out, n = fill_in_selection(scan, sel)
     assert n == 1 and len(boundary_loops(out.faces)) == 2  # the other hole stays open
+
+
+def test_find_and_close_screw_channel():
+    """A screw channel through a closed crown is found and its top is closed; the crown stays closed."""
+    from proview.model_builder import boundary_loops, signed_volume
+    from proview.repair import channel_openings, close_channel, find_channels
+
+    nt = 60
+    th = np.linspace(0, 2 * np.pi, nt, endpoint=False)
+    prof = []
+    for (r0, z0), (r1, z1) in zip([(1.2, 0), (3, 0), (3.3, 3), (3, 6), (2, 7), (1.2, 7)],
+                                  [(3, 0), (3.3, 3), (3, 6), (2, 7), (1.2, 7), (1.2, 0)]):
+        k = max(1, int(np.hypot(r1 - r0, z1 - z0) / 0.2))
+        prof += [(r0 + (r1 - r0) * t, z0 + (z1 - z0) * t) for t in np.linspace(0, 1, k, endpoint=False)]
+    V = np.vstack([np.column_stack([r * np.cos(th), r * np.sin(th), np.full(nt, z)]) for r, z in prof])
+    n = len(prof)
+    F = []
+    for k in range(n):
+        for i in range(nt):
+            a, b = k * nt + i, k * nt + (i + 1) % nt
+            a2, b2 = ((k + 1) % n) * nt + i, ((k + 1) % n) * nt + (i + 1) % nt
+            F += [(a, b, a2), (b, b2, a2)]
+    crown = Mesh(V, np.array(F))
+    if signed_volume(crown.vertices, crown.faces) < 0:
+        crown = Mesh(V, np.array(F)[:, ::-1])
+    chs = find_channels(crown)
+    assert len(chs) == 1 and abs(2 * chs[0].radius - 2.4) < 0.1
+    assert channel_openings(crown, chs[0]) == (True, True)
+    up = chs[0].centre + chs[0].axis * (50 if chs[0].axis[2] > 0 else -50)
+    closed, ok = close_channel(crown, chs[0], up)
+    assert ok and not boundary_loops(closed.faces)
+    e = np.sort(np.concatenate([closed.faces[:, [0, 1]], closed.faces[:, [1, 2]], closed.faces[:, [2, 0]]]), 1)
+    assert np.unique(e, axis=0, return_counts=True)[1].max() == 2  # manifold
+    left = find_channels(closed)
+    assert all(sum(channel_openings(closed, c)) == 1 for c in left)  # only the bottom stays open

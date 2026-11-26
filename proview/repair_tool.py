@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QListWidget,
     QPushButton,
     QSlider,
     QToolButton,
@@ -543,6 +544,31 @@ class RepairPanel(QWidget):
         rl.addWidget(b)
         self.hole_max.valueChanged.connect(lambda _v: self.refresh())
         lay.addWidget(rep)
+
+        # ---------------- screw holes
+        sh = QGroupBox("Screw holes")
+        sl = QVBoxLayout(sh)
+        b = QPushButton("Find screw holes")
+        b.setToolTip("Finds round channels (screw access holes) in the selected model")
+        b.clicked.connect(lambda _=False: self.find_screw_holes())
+        sl.addWidget(b)
+        self.screw_list = QListWidget()
+        self.screw_list.setMaximumHeight(120)
+        self.screw_list.currentRowChanged.connect(lambda r: self._show_screw_hole(r))
+        self.screw_list.itemDoubleClicked.connect(lambda _it: self.close_screw_hole())
+        sl.addWidget(self.screw_list)
+        b = QPushButton("Close the hole (the side you look at)")
+        b.setProperty("primary", True)
+        b.setToolTip("Closes the opening of the selected hole that faces you with a smooth surface that "
+                     "follows the shape around it; the channel is capped deeper inside (the model stays closed)")
+        b.clicked.connect(lambda _=False: self.close_screw_hole())
+        sl.addWidget(b)
+        hint = QLabel("Turn the view so the opening to close faces you. Ctrl+Z undoes it.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#aab0bb; font-size:11px;")
+        sl.addWidget(hint)
+        lay.addWidget(sh)
+        self.screw_holes = []  # (model, channel)
         self.result_lbl = QLabel("")
         self.result_lbl.setWordWrap(True)
         lay.addWidget(self.result_lbl)
@@ -619,6 +645,72 @@ class RepairPanel(QWidget):
                     else:
                         big += 1
         self.holes_lbl.setText(tr("repair_found", small=small, big=big))
+
+    # ------------------------------------------------------------ screw holes
+    def _camera_local(self, model):
+        cam = self.sculpt.viewer.ren.GetActiveCamera()
+        inv = np.linalg.inv(model.matrix)
+        p = np.array(cam.GetPosition(), float)
+        return inv[:3, :3] @ p + inv[:3, 3]
+
+    def find_screw_holes(self):
+        from .repair import channel_openings, find_channels
+
+        models = self.get_models()
+        self.screw_list.clear()
+        self.screw_holes = []
+        if not models:
+            self.status(tr("select_model_first"))
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            for m in models:
+                for ch in find_channels(m.mesh):
+                    top, bottom = channel_openings(m.mesh, ch)
+                    if not (top or bottom):
+                        continue
+                    self.screw_holes.append((m, ch))
+                    ends = "through" if top and bottom else "at one end"
+                    self.screw_list.addItem(f"Hole {len(self.screw_holes)}:  Ø {2 * ch.radius:.1f} mm  ·  "
+                                            f"{ch.h1 - ch.h0:.1f} mm deep  ·  open {ends}"
+                                            + (f"  ({m.name})" if len(models) > 1 else ""))
+        finally:
+            QApplication.restoreOverrideCursor()
+        n = len(self.screw_holes)
+        self.result_lbl.setText(f"{n} screw hole(s) found." if n else "No open screw hole found.")
+        if n:
+            self.screw_list.setCurrentRow(0)
+
+    def _show_screw_hole(self, row):
+        if not (0 <= row < len(self.screw_holes)):
+            return
+        m, ch = self.screw_holes[row]
+        if len(ch.wall) == m.mesh.n_faces:
+            m.set_selection(ch.wall.copy())
+            self.sculpt.viewer.render()
+            self.cut_panel.refresh()
+
+    def close_screw_hole(self):
+        from .repair import close_channel
+
+        row = self.screw_list.currentRow()
+        if not (0 <= row < len(self.screw_holes)):
+            self.status("Find the screw holes first and pick one.")
+            return
+        m, ch = self.screw_holes[row]
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            mesh, ok = close_channel(m.mesh, ch, self._camera_local(m))
+        finally:
+            QApplication.restoreOverrideCursor()
+        if not ok:
+            self.status("Could not close this hole.")
+            return
+        self.push_undo(m)
+        m.set_mesh(mesh)
+        self.on_change()
+        self.status("Screw hole closed (Ctrl+Z undoes it).")
+        self.find_screw_holes()
 
     def fill(self):
         models = self.get_models()

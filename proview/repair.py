@@ -157,6 +157,39 @@ def fair_vertices(v: np.ndarray, faces: np.ndarray, free: np.ndarray, iterations
     return v
 
 
+def fair_smooth(v: np.ndarray, faces: np.ndarray, free: np.ndarray, tension: float = 0.1) -> np.ndarray:
+    """Place the ``free`` vertices on the smoothest surface that continues the fixed surface around
+    them (bi-Laplacian / thin plate): slope and curvature carry on across the patch border, so a
+    filled hole follows the shape around it instead of bulging or sagging."""
+    from scipy.sparse.linalg import spsolve
+
+    if not free.any():
+        return v
+    a = vertex_adjacency(len(v), faces)
+    # work on the patch and three rings of fixed neighbours around it
+    region = free.copy()
+    for _ in range(3):
+        region |= np.asarray(a[region].sum(0)).ravel() > 0
+    idx = np.flatnonzero(region)
+    sub = a[idx][:, idx]
+    deg = np.asarray(sub.sum(1)).ravel()
+    deg[deg == 0] = 1
+    lap = diags(np.ones(len(idx))) - diags(1.0 / deg) @ sub  # uniform Laplacian
+    l2 = (lap @ lap + tension * lap).tocsr()  # thin plate with a little tension: no overshoot
+    f_loc = free[idx]
+    A = l2[f_loc][:, f_loc].tocsc()
+    B = l2[f_loc][:, ~f_loc]
+    out = v.copy()
+    try:
+        x = np.column_stack([spsolve(A, -(B @ v[idx][~f_loc][:, k])) for k in range(3)])
+    except Exception:  # noqa: BLE001 - singular system (tiny patch): fall back to the membrane
+        return fair_vertices(v, faces, free)
+    if not np.isfinite(x).all():
+        return fair_vertices(v, faces, free)
+    out[idx[f_loc]] = x
+    return out
+
+
 def remove_dangling_faces(mesh: Mesh) -> Mesh:
     """Drop loose triangles that share no edge with the rest (left over around holes)."""
     for _ in range(5):
@@ -211,7 +244,8 @@ def fill_holes(mesh: Mesh, max_size: float | None = None, keep: list[int] | None
     allf = np.vstack(new_f)
     free = np.zeros(len(allv), bool)
     free[len(v):] = True
-    allv = fair_vertices(allv, allf, free)
+    allv = fair_vertices(allv, allf, free)  # a good start, then the smooth continuation
+    allv = fair_smooth(allv, allf, free)
     out = Mesh(allv, allf, np.vstack(new_c) if new_c is not None else None)
     return out, filled, remaining
 
@@ -335,3 +369,159 @@ def fill_in_selection(mesh: Mesh, selected: np.ndarray, clearance: float = 1.0):
                 break
     out, n, _ = fill_holes(opened, only=cur)
     return out, n
+
+
+# ---------------------------------------------------------------------- screw channels
+class Channel:
+    """A screw channel (round tunnel or blind hole) found in a model."""
+
+    def __init__(self, axis, centre, radius, h0, h1, wall):
+        self.axis = axis  # unit
+        self.centre = centre  # point on the axis
+        self.radius = radius
+        self.h0, self.h1 = h0, h1  # extent along the axis (axis @ point)
+        self.wall = wall  # bool per face
+
+    def end(self, top=True):
+        h = self.h1 if top else self.h0
+        return self.centre + self.axis * (h - self.centre @ self.axis)
+
+
+def _outward_sign(mesh: Mesh) -> float:
+    from .model_builder import boundary_loops, signed_volume
+
+    if not boundary_loops(mesh.faces):
+        return 1.0 if signed_volume(mesh.vertices, mesh.faces) >= 0 else -1.0
+    return 1.0
+
+
+def find_channels(mesh: Mesh, r_range=(0.6, 2.4), voxel=0.5) -> list:
+    """Round channels in the surface (e.g. screw access holes of implant crowns).
+
+    Each triangle votes for the axis of the cylinder it would lie on (the point at distance r along
+    its normal, into the hole); the walls of a real channel vote along one line, curved outer
+    surfaces scatter. Per radius, lines of votes become channels when their wall goes (almost) all
+    around (grooves and fissures do not)."""
+    if mesh.n_faces == 0:
+        return []
+    fn = mesh.face_normals() * _outward_sign(mesh)
+    cen = mesh.face_centroids()
+    tri = mesh.vertices[mesh.faces]
+    area = np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1) / 2
+    offs = np.array([(a, b, c) for a in (-1, 0, 1) for b in (-1, 0, 1) for c in (-1, 0, 1)])
+    cands = []
+    for r in np.arange(r_range[0], r_range[1] + 1e-9, 0.1):
+        c = cen + fn * r
+        keys = np.floor(c / voxel).astype(np.int64)
+        uniq, inv = np.unique(keys, axis=0, return_inverse=True)
+        w = np.bincount(inv.ravel(), weights=area)
+        lo = uniq.min(0) - 1
+        dims = uniq.max(0) - lo + 2
+
+        def code(k):
+            return ((k[:, 0] - lo[0]) * dims[1] + (k[:, 1] - lo[1])) * dims[2] + (k[:, 2] - lo[2])
+
+        ucode = code(uniq)
+        order = np.argsort(ucode)
+        sc, sw = ucode[order], w[order]
+        wn = np.zeros(len(uniq))
+        for o in offs:  # votes of the voxel and its neighbours (an axis on a voxel border splits them)
+            q = code(uniq + o)
+            pos = np.clip(np.searchsorted(sc, q), 0, len(sc) - 1)
+            hit = sc[pos] == q
+            wn[hit] += sw[pos[hit]]
+        need = max(1.5, 0.45 * 2 * np.pi * r * 3 * voxel)  # most of the wall ring over three voxels
+        hot = uniq[wn >= need]
+        if len(hot) < 3:
+            continue
+        # connected lines of hot voxels
+        hcode = code(hot)
+        horder = np.argsort(hcode)
+        hs = hcode[horder]
+        label = -np.ones(len(hot), int)
+        nlab = 0
+        for start in range(len(hot)):
+            if label[start] >= 0:
+                continue
+            label[start] = nlab
+            stack = [start]
+            while stack:
+                q = stack.pop()
+                nb = code(hot[q] + offs)
+                pos = np.clip(np.searchsorted(hs, nb), 0, len(hs) - 1)
+                for p_ in horder[pos[hs[pos] == nb]]:
+                    if label[p_] < 0:
+                        label[p_] = nlab
+                        stack.append(p_)
+            nlab += 1
+        for g in range(nlab):
+            pts = (hot[label == g] + 0.5) * voxel
+            if len(pts) < 3:
+                continue
+            c0 = pts.mean(0)
+            _, sv, vt = np.linalg.svd(pts - c0, full_matrices=False)
+            axis = vt[0]
+            rel = cen - c0
+            h = rel @ axis
+            lat = rel - np.outer(h, axis)
+            dist = np.linalg.norm(lat, axis=1)
+            toward = -np.einsum("ij,ij->i", lat / (dist[:, None] + 1e-12), fn)
+            span = float(np.ptp(pts @ axis)) / 2 + 3.0
+            wall = (np.abs(dist - r) < 0.35) & (np.abs(fn @ axis) < 0.35) & (toward > 0.6) & (np.abs(h) < span)
+            if area[wall].sum() < 2.0:
+                continue
+            t = np.cross(axis, [1.0, 0, 0] if abs(axis[0]) < 0.9 else [0, 1.0, 0])
+            t /= np.linalg.norm(t)
+            u = np.cross(axis, t)
+            ang = np.arctan2(lat[wall] @ u, lat[wall] @ t)
+            if len(np.unique(((ang + np.pi) / (2 * np.pi) * 12).astype(int) % 12)) < 10:
+                continue
+            hw = cen[wall] @ axis
+            if hw.max() - hw.min() < 1.0:
+                continue
+            cands.append((float(area[wall].sum()), Channel(axis, c0, float(np.median(dist[wall])),
+                                                           float(hw.min()), float(hw.max()), wall)))
+    # one channel per axis: keep the candidate with the most wall
+    cands.sort(key=lambda x: -x[0])
+    out = []
+    for _, ch in cands:
+        if any(abs(o.axis @ ch.axis) > 0.95 and
+               np.linalg.norm((ch.centre - o.centre) - ((ch.centre - o.centre) @ o.axis) * o.axis) < 0.8
+               for o in out):
+            continue
+        out.append(ch)
+    return out
+
+
+def close_channel(mesh: Mesh, ch: "Channel", towards, rim: float = 0.8, clearance: float = 1.0):
+    """Close the opening of a channel on the side of the point ``towards`` (e.g. the camera):
+    the rim around the opening and the top of the channel wall are replaced by a smooth patch that
+    continues the surface around it; the channel is capped deeper inside. Returns (mesh, ok)."""
+    axis = ch.axis.copy()
+    top = (np.asarray(towards, float) - ch.centre) @ axis > 0
+    if not top:
+        axis = -axis
+    end = ch.end(top)
+    cen = mesh.face_centroids()
+    rel = cen - end
+    h = rel @ axis
+    dist = np.linalg.norm(rel - np.outer(h, axis), axis=1)
+    sel = (dist < ch.radius + rim) & (h > -0.6) & (h < 2.5) & (np.linalg.norm(rel, axis=1) < ch.radius + rim + 3)
+    if not sel.any():
+        return mesh, False
+    out, n = fill_in_selection(mesh, sel, clearance)
+    return out, n > 0
+
+
+def channel_openings(mesh: Mesh, ch: "Channel") -> tuple[bool, bool]:
+    """(top open, bottom open): an end is closed when surface lies across it just outside."""
+    cen = mesh.face_centroids()
+    res = []
+    for top in (True, False):
+        d = ch.axis if top else -ch.axis
+        rel = cen - ch.end(top)
+        h = rel @ d
+        lat = np.linalg.norm(rel - np.outer(rel @ ch.axis, ch.axis), axis=1)
+        covered = ((lat < 0.7 * ch.radius) & (h > 0.05) & (h < 2.5)).any()
+        res.append(not covered)
+    return res[0], res[1]
