@@ -629,6 +629,19 @@ class RepairPanel(QWidget):
         QApplication.setOverrideCursor(Qt.WaitCursor)
         total = 0
         try:
+            if any(m.selection.any() for m in models if len(m.selection) == m.mesh.n_faces):
+                # a selection: close only the hole(s) inside it
+                from .repair import fill_in_selection
+
+                for m in models:
+                    if len(m.selection) != m.mesh.n_faces or not m.selection.any():
+                        continue
+                    fixed, filled = fill_in_selection(m.mesh, m.selection)
+                    if filled:
+                        self.push_undo(m)
+                        m.set_mesh(fixed)
+                        total += filled
+                models = []  # done: the holes outside the selection stay open
             for m in models:
                 loops = boundary_loops(m.mesh.faces)
                 keep = max(loops, key=len) if loops else None

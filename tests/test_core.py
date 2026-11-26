@@ -559,3 +559,24 @@ def test_fuse_closed_crown_on_scan():
     assert joined == 1
     assert out.connected_components()[0] == 1
     assert len(boundary_loops(out.faces)) == 1  # only the scan's own outer edge
+
+
+def test_fill_only_inside_selection():
+    """With a selection only the hole inside it is closed; on a closed model with a channel the
+    selected opening is closed and the model stays closed."""
+    from scipy.spatial import Delaunay
+
+    from proview.model_builder import boundary_loops
+    from proview.repair import fill_in_selection
+
+    g = np.arange(-10, 10.01, 0.5)
+    X, Y = np.meshgrid(g, g)
+    P = np.column_stack([X.ravel(), Y.ravel()])
+    t = Delaunay(P).simplices
+    c = P[t].mean(1)
+    holes = (np.hypot(c[:, 0] - 4, c[:, 1]) < 1.2) | (np.hypot(c[:, 0] + 4, c[:, 1]) < 1.2)
+    scan = Mesh(np.column_stack([P, np.zeros(len(P))]), t).remove_faces(holes)
+    assert len(boundary_loops(scan.faces)) == 3
+    sel = np.hypot(scan.face_centroids()[:, 0] - 4, scan.face_centroids()[:, 1]) < 2.0
+    out, n = fill_in_selection(scan, sel)
+    assert n == 1 and len(boundary_loops(out.faces)) == 2  # the other hole stays open

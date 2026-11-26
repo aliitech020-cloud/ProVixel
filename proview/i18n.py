@@ -144,8 +144,9 @@ _STRINGS = {
     "repair_title": ("Repair scan", "إصلاح المسح"),
     "repair_max": ("Fill holes up to", "سد الثقوب حتى"),
     "repair_found": ("Holes: {small} will be filled, {big} larger (raise the size to fill them). "
-                     "The scan's outer edge is never closed.",
-                     "ثقوب: {small} ستُسد، {big} أكبر من الحد."),
+                     "The scan's outer edge is never closed. With a selection (Cut brush) only the hole inside "
+                     "it is closed, also an opening like a screw channel in a closed crown.",
+                     "ثقوب: {small} ستُسد، {big} أكبر من الحد. مع التحديد تُسد الفتحة داخل التحديد فقط."),
     "repair_go": ("Fill holes", "سد الثقوب"),
     "repair_done": ("{n} hole(s) filled.", "تم سد {n} ثقب."),
     "builder_memory": ("Not enough memory for this quality - choose Normal or Fast.",

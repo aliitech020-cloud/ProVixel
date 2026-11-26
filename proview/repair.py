@@ -171,7 +171,7 @@ def remove_dangling_faces(mesh: Mesh) -> Mesh:
     return mesh
 
 
-def fill_holes(mesh: Mesh, max_size: float | None = None, keep: list[int] | None = None):
+def fill_holes(mesh: Mesh, max_size: float | None = None, keep: list[int] | None = None, only=None):
     """Fill boundary loops smaller than ``max_size`` (mm, bounding diagonal); never the loop ``keep``.
     Returns (new mesh, filled count, remaining open loops)."""
     from .model_builder import boundary_loops
@@ -187,6 +187,10 @@ def fill_holes(mesh: Mesh, max_size: float | None = None, keep: list[int] | None
     n = len(v)
     filled = 0
     remaining = 0
+    if only is not None:  # fill just these loops (vertex sets), whatever their size
+        wanted = [set(o) for o in only]
+        loops = [lp for lp in loops if any(set(lp) == w for w in wanted)]
+        keep_set, max_size = set(), None
     for lp in loops:
         if keep_set & set(lp):
             remaining += 1
@@ -247,3 +251,87 @@ def smooth_open_edge(mesh: Mesh, loop, distance: float) -> Mesh:
     for _ in range(4):
         v[band] = v[band] + 0.6 * weight * (sub @ v - v[band])
     return Mesh(v, mesh.faces, mesh.colors)
+
+
+def _loop_frame(v, loop):
+    """(centre, unit normal, 2D coordinates) of a boundary loop's best-fit plane."""
+    p = v[loop]
+    c = p.mean(0)
+    _, _, vt = np.linalg.svd(p - c, full_matrices=False)
+    n = vt[2]
+    t, u = vt[0], vt[1]
+    return c, n, np.stack([(p - c) @ t, (p - c) @ u], 1), (t, u)
+
+
+def _inside(pt2, poly):
+    x, y = pt2
+    inside = False
+    for (x1, y1), (x2, y2) in zip(poly, np.roll(poly, -1, 0)):
+        if (y1 > y) != (y2 > y) and x < x1 + (y - y1) * (x2 - x1) / (y2 - y1):
+            inside = not inside
+    return inside
+
+
+def fill_in_selection(mesh: Mesh, selected: np.ndarray, clearance: float = 1.0):
+    """Close the hole(s) inside the selected area only.
+
+    Open holes that touch the selection are filled, whatever their size. When there is none (a closed
+    model, e.g. a crown with a screw channel) the selected area is removed and the openings this
+    makes are closed: an opening inside another one (the channel) is first cut back until it lies at
+    least ``clearance`` mm under the outer one, then both are capped, so the model stays closed.
+    Returns (mesh, number of holes closed)."""
+    from .model_builder import boundary_loops
+
+    selected = np.asarray(selected, bool)
+    if not selected.any():
+        return mesh, 0
+    loops = boundary_loops(mesh.faces) if mesh.n_faces else []
+    sel_v = np.zeros(mesh.n_vertices, bool)
+    sel_v[mesh.faces[selected].ravel()] = True
+    touching = [lp for lp in loops if sel_v[lp].any()]
+    if touching:
+        out, n, _ = fill_holes(mesh, only=touching)
+        return out, n
+    # nothing open there: open the selected area, then close what was opened
+    opened = remove_dangling_faces(mesh.remove_faces(selected))
+    old_ids = set()
+    for lp in boundary_loops(mesh.faces) if loops else []:
+        old_ids |= set(map(tuple, np.round(mesh.vertices[lp], 6)))
+    def new_loops(m):
+        return [lp for lp in boundary_loops(m.faces)
+                if not set(map(tuple, np.round(m.vertices[lp], 6))) <= old_ids]
+    cur = new_loops(opened)
+    if not cur:
+        return mesh, 0
+    if len(cur) >= 2:
+        # the outer opening (largest in its plane) and openings inside it (a channel)
+        def area(m, lp):
+            _, _, xy, _ = _loop_frame(m.vertices, lp)
+            return abs(0.5 * np.sum(xy[:, 0] * np.roll(xy[:, 1], -1) - xy[:, 1] * np.roll(xy[:, 0], -1)))
+        for _ in range(60):
+            outer = max(cur, key=lambda lp: area(opened, lp))
+            c, n, xy, (t, u) = _loop_frame(opened.vertices, outer)
+            # normal towards the outside of the model: away from the remaining surface near the loop
+            rest = opened.face_centroids()
+            near = np.linalg.norm(rest - c, axis=1) < 2.0 * float(np.linalg.norm(xy, axis=1).max())
+            if near.any() and ((rest[near] - c) @ n).mean() > 0:
+                n = -n
+            inner = []
+            for lp in cur:
+                if lp is outer:
+                    continue
+                q = opened.vertices[lp].mean(0) - c
+                if _inside((q @ t, q @ u), xy):
+                    inner.append(lp)
+            shallow = [lp for lp in inner if ((opened.vertices[lp] - c) @ n).max() > -clearance]
+            if not shallow:
+                break
+            ring = np.zeros(opened.n_vertices, bool)
+            for lp in shallow:
+                ring[lp] = True
+            opened = remove_dangling_faces(opened.remove_faces(ring[opened.faces].any(1)))
+            cur = new_loops(opened)
+            if len(cur) < 2:
+                break
+    out, n, _ = fill_holes(opened, only=cur)
+    return out, n
