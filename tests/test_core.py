@@ -683,6 +683,15 @@ def test_join_layers_crown_shells():
     outer = dome([(3.0, 0.0), (3.4, 3.0), (3.0, 6.0), (1.5, 7.2), (0.2, 7.5)], 72, True)
     inner = dome([(2.4, 0.4), (2.6, 3.0), (2.2, 5.0), (1.0, 5.6), (0.2, 5.8)], 60, False)
     out, n = join_layers(merge_meshes([outer, inner]), 1.5)
+    # the inspector sees two layers (not two holes) and Repair all joins them, keeping the crown hollow
+    from proview.inspect_mesh import analyze, repair_all
+
+    rep = analyze(merge_meshes([outer, inner]), keep_outer_edge=False)
+    assert rep.count("layers") == 1 and rep.count("hole") == 0, rep.summary
+    fixed = repair_all(merge_meshes([outer, inner]), keep_outer_edge=False)
+    rep = analyze(fixed)
+    assert rep.closed and rep.n_parts == 1 and not rep.issues, rep.summary
+    assert abs(signed_volume(fixed.vertices, fixed.faces)) < 0.7 * abs(signed_volume(outer.vertices, outer.faces))
     assert n == 1 and out.connected_components()[0] == 1
     assert not boundary_loops(out.faces) and signed_volume(out.vertices, out.faces) > 0
 

@@ -9,12 +9,13 @@ from scipy.spatial import cKDTree
 
 from .mesh import Mesh
 
-PLURAL = {"edge": "open edges", "hole": "holes", "nonmanifold": "non-manifold spots", "loose": "loose pieces",
+PLURAL = {"layers": "unjoined layers", "edge": "open edges", "hole": "holes", "nonmanifold": "non-manifold spots", "loose": "loose pieces",
           "degenerate": "degenerate spots", "flipped": "flipped spots"}
-SINGULAR = {"edge": "open edge", "hole": "hole", "nonmanifold": "non-manifold spot", "loose": "loose piece",
+SINGULAR = {"layers": "unjoined layers", "edge": "open edge", "hole": "hole", "nonmanifold": "non-manifold spot", "loose": "loose piece",
             "degenerate": "degenerate spot", "flipped": "flipped spot"}
 
 KINDS = {
+    "layers": ("Layers not joined", (0.35, 1.0, 0.35)),
     "edge": ("Open edge", (0.15, 0.35, 1.0)),
     "hole": ("Hole", (1.0, 0.15, 0.12)),
     "nonmanifold": ("Non-manifold", (1.0, 0.2, 1.0)),
@@ -36,7 +37,7 @@ class Issue:
     @property
     def label(self) -> str:
         name = KINDS[self.kind][0]
-        if self.kind in ("edge", "hole"):
+        if self.kind in ("edge", "hole", "layers"):
             return f"{name}: {self.size:.1f} mm"
         if self.kind == "loose":
             return f"{name}: {int(self.size)} triangles"
@@ -58,7 +59,7 @@ class Report:
     @property
     def summary(self) -> str:
         parts = []
-        for k in ("hole", "edge", "nonmanifold", "loose", "degenerate", "flipped"):
+        for k in ("layers", "hole", "edge", "nonmanifold", "loose", "degenerate", "flipped"):
             n = self.count(k)
             if n:
                 parts.append(f"{n} {PLURAL[k] if n > 1 else SINGULAR[k]}")
@@ -95,6 +96,48 @@ def _outer_loop(v, loops, diag):
     return lp if loop_size(v, lp) >= 0.25 * diag else None
 
 
+def _loop_parts(mesh, loops):
+    """The part (connected piece) each loop belongs to, and the face labels."""
+    count, lab = mesh.connected_components()
+    vpart = np.full(len(mesh.vertices), -1)
+    vpart[mesh.faces.ravel()] = np.repeat(lab, 3)
+    return [int(vpart[lp[0]]) for lp in loops], lab
+
+
+def _edges_and_layers(mesh, loops, gap=1.5):
+    """Outer edges (the longest large loop of each part) and pairs of such edges of different
+    parts lying within ``gap`` of each other along their whole length (layers to be joined)."""
+    from .model_builder import _loop_length
+    from .repair import loop_size
+
+    v = mesh.vertices
+    part_of, lab = _loop_parts(mesh, loops)
+    edges = set()
+    for p in set(part_of):
+        mine = [i for i, q in enumerate(part_of) if q == p]
+        fv = v[np.unique(mesh.faces[lab == p])]
+        pdiag = float(np.linalg.norm(fv.max(0) - fv.min(0))) or 1.0
+        best = max(mine, key=lambda i: _loop_length(v, loops[i]))
+        if loop_size(v, loops[best]) >= 0.25 * pdiag:
+            edges.add(best)
+    pairs, used = [], set()
+    cand = sorted(edges, key=lambda i: -_loop_length(v, loops[i]))
+    for a in cand:
+        if a in used:
+            continue
+        ta = cKDTree(v[loops[a]])
+        for b in cand:
+            if b == a or b in used or part_of[b] == part_of[a]:
+                continue
+            d1 = ta.query(v[loops[b]])[0]
+            d2 = cKDTree(v[loops[b]]).query(v[loops[a]])[0]
+            if np.percentile(d1, 90) < gap and np.percentile(d2, 90) < gap:
+                pairs.append((a, b))
+                used |= {a, b}
+                break
+    return edges, pairs
+
+
 def analyze(mesh: Mesh, keep_outer_edge: bool = True) -> Report:
     """Find the problems of a mesh. With ``keep_outer_edge`` the longest open edge of an open
     model (a scan's edge) is an 'edge', not a 'hole'."""
@@ -116,14 +159,24 @@ def analyze(mesh: Mesh, keep_outer_edge: bool = True) -> Report:
     inv = inv.ravel()
     # holes / open edges
     loops = boundary_loops(orient_consistently(mesh).faces)  # flipped triangles are no holes
-    outer = _outer_loop(v, loops, diag) if keep_outer_edge else None
-    for lp in loops:
+    edges, pairs = _edges_and_layers(mesh, loops) if loops else (set(), [])
+    in_pair = {i for pr in pairs for i in pr}
+    for a, b in pairs:  # two layers (e.g. a crown's outer and inner surface) whose margins face each other
+        pts = v[loops[a]]
+        k = int(np.argmax(pts[:, 2]))
+        n = vn[loops[a]].mean(0)
+        rep.issues.append(Issue("layers", pts[k], n / (np.linalg.norm(n) or 1.0), loop_size(v, loops[a]),
+                                loop=list(loops[a]) + [loops[a][0]] + list(loops[b])))
+    for i, lp in enumerate(loops):
+        if i in in_pair:
+            continue
         pts = v[lp]
         c = pts.mean(0)
         k = int(np.argmin(np.linalg.norm(pts - c, axis=1)))
         n = vn[lp].mean(0)
         n = n / (np.linalg.norm(n) or 1.0)
-        rep.issues.append(Issue("edge" if lp is outer else "hole", pts[k], n, loop_size(v, lp), loop=list(lp)))
+        kind = "edge" if keep_outer_edge and i in edges else "hole"
+        rep.issues.append(Issue(kind, pts[k], n, loop_size(v, lp), loop=list(lp)))
     # non-manifold edges (3+ triangles) and vertices where open edges cross (bowties)
     bad_e = np.flatnonzero(cnt[inv] > 2)
     nm_pts = list(v[es[bad_e]].mean(1)) if len(bad_e) else []
@@ -200,16 +253,23 @@ def repair_all(mesh: Mesh, keep_outer_edge: bool = True, max_hole: float = 1e9, 
     rep = analyze(mesh, keep_outer_edge)
     spots = [i.position for i in rep.issues if i.kind == "nonmanifold"]
     if spots:
-        outer = [i for i in rep.issues if i.kind == "edge"]
-        keep_pts = mesh.vertices[outer[0].loop] if outer else None
+        outer = [i.loop for i in rep.issues if i.kind in ("edge", "layers")]
+        keep_pts = mesh.vertices[np.concatenate(outer)] if outer else None
         mesh = _repair_seam(mesh, np.array(spots), radius=2.0, max_hole=6.0, keep_pts=keep_pts)
     mesh = remove_dangling_faces(mesh)
+    loops = boundary_loops(mesh.faces)
+    if loops and _edges_and_layers(mesh, loops)[1]:
+        from .fuse import join_layers
+
+        progress("Joining the layers")
+        mesh, _ = join_layers(mesh, 1.5, progress=progress)
     progress("Filling holes")
     loops = boundary_loops(mesh.faces)
     if loops:
-        diag = float(np.linalg.norm(mesh.vertices.max(0) - mesh.vertices.min(0))) or 1.0
-        keep_loop = _outer_loop(mesh.vertices, loops, diag) if keep_outer_edge else None
-        mesh, _, _ = fill_holes(mesh, max_size=max_hole, keep=keep_loop)
+        edges = _edges_and_layers(mesh, loops)[0] if keep_outer_edge else set()
+        fill = [lp for i, lp in enumerate(loops) if i not in edges]
+        if fill:
+            mesh, _, _ = fill_holes(mesh, max_size=max_hole, only=fill)
     return mesh
 
 
