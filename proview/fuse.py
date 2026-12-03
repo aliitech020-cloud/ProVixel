@@ -478,3 +478,25 @@ def fuse_meshes(meshes: list[Mesh], gap: float = 1.0, progress=lambda text: None
         out, joined = fuse_pair(out, meshes[i], gap, lambda t, p=prefix: progress(p + t), region)
         n_joined += joined > 0
     return out, n_joined
+
+
+def join_layers(mesh: Mesh, gap: float = 1.5, progress=lambda text: None) -> tuple[Mesh, int]:
+    """Join the separate open layers of one model (e.g. a crown exported as an outer surface and an
+    inner surface whose margins are not connected) into one part: facing open edges within ``gap``
+    are stitched and the seam is cleaned. Returns (mesh, number of layers joined)."""
+    count, lab = mesh.connected_components()
+    if count < 2:
+        return mesh, 0
+    sizes = np.bincount(lab, minlength=count)
+    order = [int(i) for i in np.argsort(-sizes) if sizes[i] >= 3]
+    pieces = [mesh.keep_faces(lab == i) for i in order]
+    base, rest = pieces[0], pieces[1:]
+    joined = 0
+    for k, piece in enumerate(rest):
+        progress(f"Joining layer {k + 2}/{len(pieces)}")
+        if not boundary_loops(piece.faces):  # a closed piece has no edge to join
+            base = merge_meshes([base, piece])
+            continue
+        base, j = fuse_pair(base, piece, gap=gap, trim=False)
+        joined += j > 0
+    return base, joined

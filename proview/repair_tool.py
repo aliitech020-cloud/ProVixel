@@ -543,6 +543,22 @@ class RepairPanel(QWidget):
         b.clicked.connect(lambda _=False: self.fill())
         rl.addWidget(b)
         self.hole_max.valueChanged.connect(lambda _v: self.refresh())
+        jrow = QHBoxLayout()
+        jb = QPushButton("Join layers into one part")
+        jb.setToolTip("For a model made of separate open layers (e.g. a crown exported as an outer and an inner "
+                      "surface whose margins are not connected): their facing edges are joined so the model "
+                      "becomes one closed part")
+        jb.clicked.connect(lambda _=False: self.join_layers())
+        jrow.addWidget(jb, 1)
+        jrow.addWidget(QLabel("gap up to"))
+        self.join_gap = QDoubleSpinBox()
+        self.join_gap.setRange(0.1, 5.0)
+        self.join_gap.setSingleStep(0.1)
+        self.join_gap.setDecimals(1)
+        self.join_gap.setSuffix(" mm")
+        self.join_gap.setValue(1.5)
+        jrow.addWidget(self.join_gap)
+        rl.addLayout(jrow)
         lay.addWidget(rep)
 
         # ---------------- screw holes
@@ -780,6 +796,39 @@ class RepairPanel(QWidget):
         self.on_change()
         self.status("Screw hole closed (Ctrl+Z undoes it).")
         self.find_screw_holes()
+
+    def join_layers(self):
+        from .fuse import join_layers
+
+        models = self.get_models()
+        if not models:
+            self.status(tr("select_model_first"))
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        total, single = 0, 0
+        try:
+            for m in models:
+                if m.mesh.connected_components()[0] < 2:
+                    single += 1
+                    continue
+                out, n = join_layers(m.mesh, self.join_gap.value(),
+                                     lambda t: (self.status(t), QApplication.processEvents()))
+                if n:
+                    self.push_undo(m)
+                    m.set_mesh(out)
+                    total += n
+        finally:
+            QApplication.restoreOverrideCursor()
+        if total:
+            text = f"{total} layer(s) joined: the model is one part now (Ctrl+Z undoes it)."
+        elif single == len(models):
+            text = "The model is already one part: there are no separate layers to join."
+        else:
+            text = "No layer edges close enough: raise 'gap up to'."
+        self.result_lbl.setText(text)
+        self.status(text)
+        self.on_change()
+        self.refresh()
 
     def fill(self):
         models = self.get_models()

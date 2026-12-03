@@ -651,3 +651,37 @@ def test_pick_hole_and_fill_blind_channel():
     assert ok and not boundary_loops(m2.faces) and m2.connected_components()[0] == 1
     seat = channel_at(m2, [1.85, 0, 1.5])
     assert seat is not None and abs(2 * seat.radius - 3.7) < 0.1
+
+
+def test_join_layers_crown_shells():
+    """A crown made of an outer and an inner open surface becomes one closed part."""
+    from proview.fuse import join_layers
+    from proview.mesh import merge_meshes
+    from proview.model_builder import boundary_loops, signed_volume
+
+    def dome(corners, nt, outward):
+        prof = []
+        for (r0, z0), (r1, z1) in zip(corners[:-1], corners[1:]):
+            k = max(1, int(np.hypot(r1 - r0, z1 - z0) / 0.25))
+            prof += [(r0 + (r1 - r0) * t, z0 + (z1 - z0) * t) for t in np.linspace(0, 1, k, endpoint=False)]
+        prof.append(corners[-1])
+        th = np.linspace(0, 2 * np.pi, nt, endpoint=False)
+        V = list(np.vstack([np.column_stack([r * np.cos(th), r * np.sin(th), np.full(nt, z)]) for r, z in prof]))
+        F = []
+        n = len(prof)
+        for k in range(n - 1):
+            for i in range(nt):
+                a, b = k * nt + i, k * nt + (i + 1) % nt
+                F += [(a, b, a + nt), (b, b + nt, a + nt)]
+        c = len(V)
+        V.append([0, 0, prof[-1][1] + 0.3])
+        F += [(c, (n - 1) * nt + i, (n - 1) * nt + (i + 1) % nt) for i in range(nt)]
+        m = Mesh(np.array(V), np.array(F))
+        s = np.einsum("ij,ij->i", m.face_normals(), m.face_centroids() - [0, 0, 2]).mean()
+        return Mesh(m.vertices, m.faces[:, ::-1]) if (s < 0) == outward else m
+
+    outer = dome([(3.0, 0.0), (3.4, 3.0), (3.0, 6.0), (1.5, 7.2), (0.2, 7.5)], 72, True)
+    inner = dome([(2.4, 0.4), (2.6, 3.0), (2.2, 5.0), (1.0, 5.6), (0.2, 5.8)], 60, False)
+    out, n = join_layers(merge_meshes([outer, inner]), 1.5)
+    assert n == 1 and out.connected_components()[0] == 1
+    assert not boundary_loops(out.faces) and signed_volume(out.vertices, out.faces) > 0
