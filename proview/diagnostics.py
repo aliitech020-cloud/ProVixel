@@ -145,6 +145,38 @@ def _selftest_implant(win, app, root):
     win.a_implant.setChecked(False)
 
 
+def _selftest_inspect(win):
+    import numpy as np
+
+    from .mesh import Mesh
+    from .model import Model
+
+    rng = np.random.default_rng(1)
+    pts = rng.normal(size=(800, 3))
+    pts = pts / np.linalg.norm(pts, axis=1, keepdims=True) * 8
+    from scipy.spatial import ConvexHull
+
+    f = ConvexHull(pts).simplices.copy()
+    m = Mesh(pts, f)
+    out = np.einsum("ij,ij->i", m.face_normals(), m.face_centroids()) < 0
+    f[out] = f[out][:, ::-1]
+    c = Mesh(pts, f).face_centroids()
+    f = f[np.linalg.norm(c - [8, 0, 0], axis=1) > 2.0]  # one hole
+    win._add_model(Model("inspect test", Mesh(pts, f)))
+    model = win.viewer.models[-1]
+    win.model_list.setCurrentRow(len(win.viewer.models) - 1)
+    win.a_inspect.setChecked(True)
+    ip = win.inspect_panel
+    assert any(iss.kind == "hole" for mm, iss, _p in ip.entries if mm is model), "inspect: hole not found"
+    assert ip.pins.actors, "inspect: no pins"
+    ip.list.setCurrentRow(0)
+    ip.repair()
+    left = [iss.label for mm, iss, _p in ip.entries if mm is model]
+    assert not left, f"inspect: still {left} after repair"
+    win.a_inspect.setChecked(False)
+    assert not ip.pins.actors
+
+
 def run_selftest(win, app, out_png: str) -> None:
     """Exercise the main features, save a screenshot and quit (exit code 0 = ok)."""
     import numpy as np
@@ -315,6 +347,8 @@ def run_selftest(win, app, out_png: str) -> None:
         # implant: a small library with one scan body, a scan of it, identify + suggest
         _selftest_implant(win, app, tempfile.mkdtemp(prefix="provixel_lib_"))
         log("selftest: implant ok")
+        _selftest_inspect(win)
+        log("selftest: inspect ok")
         win.viewer.screenshot(out_png)
         log("selftest: PASSED")
         app.exit(0)

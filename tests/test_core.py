@@ -685,3 +685,39 @@ def test_join_layers_crown_shells():
     out, n = join_layers(merge_meshes([outer, inner]), 1.5)
     assert n == 1 and out.connected_components()[0] == 1
     assert not boundary_loops(out.faces) and signed_volume(out.vertices, out.faces) > 0
+
+
+def test_inspect_finds_and_repairs():
+    """The inspector marks holes, flipped / degenerate / non-manifold spots and loose pieces;
+    Repair all leaves one closed part."""
+    from scipy.spatial import ConvexHull
+
+    from proview.inspect_mesh import analyze, repair_all
+    from proview.mesh import merge_meshes
+
+    rng = np.random.default_rng(0)
+    pts = rng.normal(size=(3000, 3))
+    pts = pts / np.linalg.norm(pts, axis=1, keepdims=True) * 10
+    f = ConvexHull(pts).simplices.copy()
+    m = Mesh(pts, f)
+    out = np.einsum("ij,ij->i", m.face_normals(), m.face_centroids()) < 0
+    f[out] = f[out][:, ::-1]
+    c = Mesh(pts, f).face_centroids()
+    hole = np.linalg.norm(c - [10, 0, 0], axis=1) < 2.0
+    flipped = np.linalg.norm(c - [0, 10, 0], axis=1) < 2.0
+    f[flipped] = f[flipped][:, ::-1]
+    f = f[~hole]
+    e0 = f[100]
+    V = np.vstack([pts, pts[e0[0]] + [0, 0, 3]])
+    F = np.vstack([f, [[e0[0], e0[1], len(pts)]], [[f[5][0], f[5][0], f[5][1]]]])
+    broken = merge_meshes([Mesh(V, F), Mesh(np.array([[30, 0, 0], [31, 0, 0], [30, 1, 0.0]]), np.array([[0, 1, 2]]))])
+    rep = analyze(broken)
+    for kind in ("hole", "nonmanifold", "loose", "degenerate", "flipped"):
+        assert rep.count(kind) >= 1, (kind, rep.summary)
+    fixed = analyze(repair_all(broken))
+    assert fixed.closed and not fixed.issues and fixed.n_parts == 1, fixed.summary
+    # an open scan: its outer edge is an edge, not a hole, and is kept
+    cap = Mesh(pts, f[Mesh(pts, f).face_centroids()[:, 2] > -5])
+    rep = analyze(cap)
+    assert rep.count("edge") == 1 and rep.count("hole") == 1, rep.summary
+    assert analyze(repair_all(cap)).count("edge") == 1

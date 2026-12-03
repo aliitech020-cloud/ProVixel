@@ -55,6 +55,8 @@ _ICONS = {
     "implant": f'<path d="M9 2.5h6v6.5H9Z" stroke="{GREEN}"/><path d="M10.5 2.5v6.5" stroke="{GREEN}"/>'
                '<path d="M8 11h8l-.6 2H8.6ZM8.4 14l7.2 1.2M8.6 16.4l6.8 1.2M9 18.8l6 1M10 21.2h4"/>'
                f'<path d="M12 9v2" stroke="{ACCENT}"/>',
+    "inspect": '<circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.300 15.300 21 21"/>'
+               f'<path d="M10.500 6.800v4.300" stroke="{RED}" stroke-width="2"/><circle cx="10.5" cy="13.9" r=".6" fill="{RED}" stroke="{RED}"/>',
     "history": '<path d="M3.5 12a8.5 8.5 0 1 0 2.5-6"/><path d="M3 4.5V9h4.5"/>'
                f'<path d="M12 7.5V12l3 2" stroke="{ACCENT}"/>',
     "settings": '<circle cx="12" cy="12" r="3"/>'
