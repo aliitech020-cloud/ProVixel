@@ -763,7 +763,8 @@ def test_angle_tool_reads_axis_and_view_angle(tilt):
     axis = R @ np.array([0, 0, 1.0])
     assert angle_between(s.axis, axis) < 1.0 and s.axis @ axis > 0
     assert abs(s.diameter - 4) < 0.1
-    assert np.linalg.norm(s.centre - R @ np.array([0, 0, 6.0])) < 0.15
+    off = s.centre - (s.centre @ axis) * axis
+    assert np.linalg.norm(off) < 0.1 and abs(s.centre @ axis - 9) < 0.5
     s.view = [0, 0, -1.0]  # seen from below: the same line
     assert abs(s.angle - tilt) < 1.0 and s.view[2] > 0
     s.view = with_angle(s.axis, [0, 1.0, 0.2], 17)
@@ -776,3 +777,55 @@ def test_angle_tool_reads_axis_and_view_angle(tilt):
     from proview.model_builder import signed_volume
 
     assert 30 < signed_volume(tv, tf) < 31.5
+
+
+@pytest.mark.parametrize("tilt,az,click", [(18, 40, (3.4, 0.4, 0)), (10, 200, (1.0, 2.2, -1.5)), (25, 300, (1.25, 0, -0.5))])
+def test_angle_tool_wing_scan_body(tilt, az, click):
+    """A flat, wing-shaped scan body (bar with a screw hole on a round stem): the axis is that of the
+    hole and stem, wherever it is clicked - not that of a rounded corner of the bar."""
+    from scipy import ndimage
+
+    from vtkmodules.util.numpy_support import numpy_to_vtk, vtk_to_numpy
+    from vtkmodules.vtkCommonDataModel import vtkImageData
+    from vtkmodules.vtkFiltersCore import vtkFlyingEdges3D
+
+    from proview.scan_axis import find_axis
+
+    a, z = np.radians(tilt), np.radians(az)
+    R = np.array([[np.cos(z), -np.sin(z), 0], [np.sin(z), np.cos(z), 0], [0, 0, 1]]) @ \
+        np.array([[np.cos(a), 0, np.sin(a)], [0, 1, 0], [-np.sin(a), 0, np.cos(a)]])
+    h, top = 0.2, 7.5
+    lo = np.array([-9.0, -9.0, -2.0])
+    X = np.stack(np.meshgrid(np.arange(-9, 9, h), np.arange(-9, 9, h), np.arange(-2, 10.5, h), indexing="ij"), -1)
+    Q = X @ R
+    r = np.hypot(Q[..., 0], Q[..., 1])
+    t = np.clip((Q[..., 2] - 2) / 2.5, 0, 1)
+    bar = np.maximum(np.abs(Q[..., 0]) - (1.8 + 2.7 * t), np.abs(Q[..., 1]) - (1.8 + 0.45 * t))
+    bar = np.maximum(np.maximum(bar, r - 4.8), np.maximum(Q[..., 2] - top, 2 - Q[..., 2]))
+    solid = np.minimum(bar, np.maximum(r - 1.8, Q[..., 2] - 5))
+    solid = np.maximum(solid, np.where(Q[..., 2] > top - 3, 1.25 - r, -9))
+    solid = np.minimum(solid, X[..., 2] - 0.4 * np.sin(X[..., 0]) + 0.05 * X[..., 1] ** 2)
+    solid = ndimage.gaussian_filter(solid, 0.7)
+    im = vtkImageData()
+    im.SetDimensions(*solid.shape)
+    im.SetSpacing(h, h, h)
+    im.SetOrigin(*lo)
+    im.GetPointData().SetScalars(numpy_to_vtk(solid.ravel(order="F"), deep=True))
+    fe = vtkFlyingEdges3D()
+    fe.SetInputData(im)
+    fe.SetValue(0, 0.0)
+    fe.Update()
+    V = vtk_to_numpy(fe.GetOutput().GetPoints().GetData()).astype(float)
+    F = vtk_to_numpy(fe.GetOutput().GetPolys().GetConnectivityArray()).reshape(-1, 3)
+    V = V + np.random.default_rng(0).normal(0, 0.01, V.shape)
+    loc = V[F].mean(1) @ R
+    deep = (np.hypot(loc[:, 0], loc[:, 1]) < 1.5) & (loc[:, 2] < top - 1.2) & (loc[:, 2] > top - 3.5)
+    F = F[~deep]  # the scanner does not reach far into the hole
+    c = V[F].mean(1)
+    p = c[np.argmin(np.linalg.norm(c - R @ (np.array(click) + [0, 0, top]), axis=1))]
+    look = R @ np.array([0.3, 0.3, 0.9])
+    found = find_axis(V, F, p, look)
+    assert found is not None and "hole" in found.basis
+    assert np.degrees(np.arccos(min(1.0, found.axis @ R[:, 2]))) < 1.0
+    off = found.centre - (found.centre @ R[:, 2]) * R[:, 2]
+    assert np.linalg.norm(off) < 0.15

@@ -150,7 +150,7 @@ def _selftest_implant(win, app, root):
     assert ap.site is not None and ap.site.axis[2] > 0.999, "angle: scan body axis not found"
     ap.look_along(np.array([np.sin(np.radians(20)), 0.0, np.cos(np.radians(20))]))
     ap.from_view()
-    assert abs(ap.site.angle - 20) < 1.5, f"angle: {ap.site.angle}"
+    assert abs(ap.site.angle - 20) < 0.5, f"angle: {ap.site.angle}"
     ap.angle.setValue(15.0)
     assert abs(ap.site.angle - 15) < 0.1 and ap.site.view[0] > 0.2, "angle: exact angle"
     assert ap.overlay.actors

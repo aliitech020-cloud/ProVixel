@@ -1,5 +1,5 @@
-"""Angle tool: reads the axis of a scan body (no library, no company), draws it as a cylinder, and
-draws a second cylinder along the direction you look from, with the angle between the two."""
+"""Angle tool: reads the axis of the scan bodies (no library, no company), draws them as cylinders,
+and draws a second cylinder on each along the direction you look from, with the angle between the two."""
 from __future__ import annotations
 
 import numpy as np
@@ -17,8 +17,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .implant_fit import _perp_basis, scan_site
+from .implant_fit import _perp_basis
 from .implant_tool import Overlay, _Picker
+from .scan_axis import find_axis
 
 AXIS_COLOR = (0.3, 0.9, 0.45)
 VIEW_COLOR = (1.0, 0.6, 0.15)
@@ -72,8 +73,13 @@ class Site:
         self.model = model
         self.diameter = diameter
         self._centre = np.linalg.inv(model.matrix) @ np.append(centre, 1.0)
-        self._axis = model.matrix[:3, :3].T @ unit(axis)
         self._view = None
+        self.hole = self.post = None
+        self.basis = []
+        self.set_axis(axis)
+
+    def set_axis(self, axis):
+        self._axis = self.model.matrix[:3, :3].T @ unit(axis)
 
     @property
     def centre(self):
@@ -98,13 +104,12 @@ class Site:
 
 def read_scan_body(model, point, look):
     """The axis of the scan body under a clicked point (world), or None. ``look``: towards the viewer."""
-    wv = model.world_geometry()[0]
-    cyl = scan_site(wv, model.mesh.faces, np.asarray(point, float), hint_up=look).cyl
-    if cyl is None:
+    found = find_axis(model.world_geometry()[0], model.mesh.faces, point, look)
+    if found is None:
         return None
-    # centre of the cylinder: on its axis, at the height of the click
-    c = cyl.centre + ((np.asarray(point, float) - cyl.centre) @ cyl.axis) * cyl.axis
-    return Site(model, c, cyl.axis, 2 * cyl.radius)
+    site = Site(model, found.centre, found.axis, 2 * (found.post or found.hole))
+    site.hole, site.post, site.sigma, site.basis = found.hole, found.post, found.sigma, found.basis
+    return site
 
 
 class AnglePanel(QWidget):
@@ -115,27 +120,33 @@ class AnglePanel(QWidget):
         self.overlay = Overlay(viewer)
         self.picker = _Picker(self)
         self.sites = []
+        self.common = None  # the direction looked from (world), the same for every scan body
         self.active = False
 
         lay = QVBoxLayout(self)
-        box = QGroupBox("1. Scan body")
+        box = QGroupBox("1. Scan bodies")
         bl = QVBoxLayout(box)
-        self.btn_pick = QPushButton("Click the scan body")
+        self.btn_pick = QPushButton("Click the scan bodies")
         self.btn_pick.setCheckable(True)
         self.btn_pick.setProperty("primary", True)
         self.btn_pick.toggled.connect(lambda on: self._pick_mode(on))
         bl.addWidget(self.btn_pick)
-        self.info = QLabel("Press the button, then click on the side of the scan body.")
+        self.info = QLabel("Click on each scan body, anywhere on it.")
         self.info.setWordWrap(True)
         bl.addWidget(self.info)
         self.list = QListWidget()
-        self.list.setMaximumHeight(110)
+        self.list.setMaximumHeight(190)
         self.list.currentRowChanged.connect(lambda _r: self.refresh())
         bl.addWidget(self.list)
         row = QHBoxLayout()
         b = QPushButton("Flip axis")
         b.setToolTip("If the cylinder points into the jaw instead of out of it")
         b.clicked.connect(lambda _=False: self.flip())
+        row.addWidget(b)
+        b = QPushButton("Axis from view")
+        b.setToolTip("If the green cylinder is not right: look straight down the scan body's hole, then press - the "
+                     "selected cylinder takes that direction")
+        b.clicked.connect(lambda _=False: self.axis_from_view())
         row.addWidget(b)
         b = QPushButton("Remove")
         b.clicked.connect(lambda _=False: self.remove())
@@ -146,17 +157,18 @@ class AnglePanel(QWidget):
         box = QGroupBox("2. Angle")
         bl = QVBoxLayout(box)
         self.live = QLabel("")
-        self.live.setToolTip("Angle between the scan body and the direction you look from now")
+        self.live.setWordWrap(True)
+        self.live.setToolTip("Angle between each scan body and the direction you look from now")
         bl.addWidget(self.live)
         self.btn_view = QPushButton("Look from view")
         self.btn_view.setProperty("primary", True)
         self.btn_view.setToolTip("Turn the model until you look from the direction you want, then press: a second "
-                                 "cylinder is drawn along your view")
+                                 "cylinder along your view is drawn on every scan body, with its angle")
         self.btn_view.clicked.connect(lambda _=False: self.from_view())
         bl.addWidget(self.btn_view)
         self.result = QLabel("")
         self.result.setAlignment(Qt.AlignCenter)
-        self.result.setStyleSheet("font-size:26px; font-weight:600; color:#ff9a26;")
+        self.result.setStyleSheet("font-size:22px; font-weight:600; color:#ff9a26;")
         bl.addWidget(self.result)
         form = QFormLayout()
         self.angle = QDoubleSpinBox()
@@ -164,9 +176,9 @@ class AnglePanel(QWidget):
         self.angle.setDecimals(1)
         self.angle.setSuffix("°")
         self.angle.setKeyboardTracking(False)
-        self.angle.setToolTip("Type an exact angle: the second cylinder keeps its side and leans by this much")
+        self.angle.setToolTip("Selected scan body only: its second cylinder keeps its side and leans by this much")
         self.angle.valueChanged.connect(lambda a: self.set_angle(a))
-        form.addRow("Exact angle", self.angle)
+        form.addRow("Exact angle (selected)", self.angle)
         self.diameter = QDoubleSpinBox()
         self.diameter.setRange(0.5, 6.0)
         self.diameter.setSingleStep(0.1)
@@ -183,7 +195,7 @@ class AnglePanel(QWidget):
         self.btn_look2.clicked.connect(lambda _=False: self.look_along(self.site.view if self.site else None))
         bl.addWidget(self.btn_look2)
         lay.addWidget(box)
-        hint = QLabel("Green: the scan body's direction. Orange: the direction you looked from.")
+        hint = QLabel("Green: the scan bodies' directions. Orange: the direction you looked from (the same for all).")
         hint.setWordWrap(True)
         hint.setStyleSheet("color:#8c929c; font-size:11px;")
         lay.addWidget(hint)
@@ -215,24 +227,22 @@ class AnglePanel(QWidget):
     def _pick_mode(self, on):
         if on:
             self.viewer.style.tool = self.picker
-            self.status("Click on the side of the scan body")
+            self.status("Click on each scan body. Press the button again when done")
         elif self.viewer.style.tool is self.picker:
             self.viewer.style.tool = None
 
-    def _look(self, centre=None):
-        """Unit vector towards the viewer (seen from ``centre``)."""
+    def _look(self):
+        """Unit vector towards the viewer: one direction for all scan bodies."""
         cam = self.viewer.ren.GetActiveCamera()
-        pos = np.array(cam.GetPosition())
-        if centre is not None and not cam.GetParallelProjection():
-            return unit(pos - centre)
-        return unit(pos - np.array(cam.GetFocalPoint()))
+        return unit(np.array(cam.GetPosition()) - np.array(cam.GetFocalPoint()))
 
     def _tick(self):
         if any(s.model not in self.viewer.models for s in self.sites):  # a model was removed
             self._fill()
             return
-        s = self.site
-        text = "" if s is None else f"Your view now: {angle_between(s.axis, self._look(s.centre)):.1f}°"
+        d = self._look()
+        text = "   ".join(f"{i + 1}: {angle_between(s.axis, d):.1f}°" for i, s in enumerate(self.sites))
+        text = text and f"Your view now:   {text}"
         if text != self.live.text():
             self.live.setText(text)
 
@@ -255,10 +265,11 @@ class AnglePanel(QWidget):
         finally:
             QApplication.restoreOverrideCursor()
         if site is None:
-            self.info.setText("No round scan body found there. Click on its side, near the top.")
+            self.info.setText("No scan body found there. Click on the scan body itself (its top or its side).")
             self.status(self.info.text())
             return  # picking stays on: click again
-        self.btn_pick.setChecked(False)
+        if self.common is not None:
+            site.view = self.common
         near = [i for i, s in enumerate(self.sites)
                 if s.model is model and np.linalg.norm(s.centre - site.centre) < 3.0]
         if near:  # the same scan body again: replace it
@@ -266,28 +277,41 @@ class AnglePanel(QWidget):
         else:
             self.sites.append(site)
         self._fill(near[0] if near else len(self.sites) - 1)
-        self.status("Scan body read. Turn the model to the direction you want and press Look from view")
+        self.status(f"{len(self.sites)} scan body(ies) read. Click the next one, or turn the model and press "
+                    "Look from view")
 
     def from_view(self):
-        s = self.site
-        if s is None:
+        if not self.sites:
             self.status("Click a scan body first")
             return
-        s.view = self._look(s.centre)
+        self.btn_pick.setChecked(False)
+        self.common = self._look()
+        for s in self.sites:
+            s.view = self.common
         self.refresh()
+
+    def axis_from_view(self):
+        s = self.site
+        if s is not None:
+            view = s.view
+            s.set_axis(self._look())
+            s.basis = ["view"]
+            s.view = view
+            self.refresh()
 
     def set_angle(self, degrees):
         s = self.site
         if s is None:
             return
-        s.view = with_angle(s.axis, self._look(s.centre) if s.view is None else s.view, degrees)
+        s.view = with_angle(s.axis, self._look() if s.view is None else s.view, degrees)
         self.refresh()
 
     def flip(self):
         s = self.site
         if s is not None:
-            s._axis = -s._axis
-            s.view = s.view  # to the same side again
+            view = s.view
+            s.set_axis(-s.axis)
+            s.view = view  # to the same side again
             self.refresh()
 
     def remove(self):
@@ -317,16 +341,24 @@ class AnglePanel(QWidget):
         self.btn_view.setEnabled(s is not None)
         self.angle.setEnabled(s is not None)
         self.btn_look2.setEnabled(ang is not None)
-        self.result.setText("" if ang is None else f"{ang:.1f}°")
+        angles = [(x.angle, i + 1) for i, x in enumerate(self.sites) if x.angle is not None]
+        if len(angles) > 1:
+            self.result.setText(f"Largest {max(angles)[0]:.1f}°  (no. {max(angles)[1]})")
+        else:
+            self.result.setText(f"{angles[0][0]:.1f}°" if angles else "")
         self.angle.blockSignals(True)
         self.angle.setValue(ang or 0.0)
         self.angle.blockSignals(False)
         if s is not None:
-            self.info.setText(f"Scan body Ø {s.diameter:.2f} mm")
+            names = {"hole": "screw hole", "post": "round post", "top": "flat top", "view": "your view"}
+            text = f"No. {self.list.currentRow() + 1}: axis from the " + ", ".join(names[k] for k in s.basis)
+            if len(s.basis) == 1 and s.basis != ["view"]:
+                text += ". Little of it was scanned: check that the green cylinder runs along the scan body."
+            self.info.setText(text)
         for i, x in enumerate(self.sites):
             it = self.list.item(i)
             if it is not None:
-                it.setText(f"Scan body {i + 1}" + ("" if x.angle is None else f"   {x.angle:.1f}°"))
+                it.setText(f"Scan body {i + 1}" + ("" if x.angle is None else f"      {x.angle:.1f}°"))
         if self.active:
             self._draw()
 
@@ -336,23 +368,26 @@ class AnglePanel(QWidget):
         ov = self.overlay
         ov.clear()
         r = self.diameter.value() / 2
-        for x in self.sites:
+        many = len(self.sites) > 1
+        for i, x in enumerate(self.sites):
             c, a, d = x.centre, x.axis, x.view
-            strong = x is self.site
-            ov._add(_polydata(*tube(c - a * BELOW, c + a * LENGTH, r)), AXIS_COLOR, 0.8 if strong else 0.35)
+            name = f"{i + 1}:  " if many else ""
+            ov._add(_polydata(*tube(c - a * BELOW, c + a * LENGTH, r)), AXIS_COLOR, 0.8)
             if d is None:
+                if many:
+                    self._label(c + 1.08 * LENGTH * a, str(i + 1), x is self.site)
                 continue
-            ov._add(_polydata(*tube(c, c + d * LENGTH, r)), VIEW_COLOR, 0.8 if strong else 0.35)
+            ov._add(_polydata(*tube(c, c + d * LENGTH, r)), VIEW_COLOR, 0.8)
+            self._label(c + 1.12 * LENGTH * unit(a + d), f"{name}{x.angle:.1f}°", x is self.site)
             if x.angle < 0.5:
                 continue
             t = np.radians(np.linspace(0, x.angle, 32))
             side = unit(d - (d @ a) * a)
             arc = c + 0.85 * LENGTH * (np.outer(np.cos(t), a) + np.outer(np.sin(t), side))
             ov._add(_polydata(arc, lines=[list(range(len(arc)))]), (1.0, 1.0, 1.0), width=3)
-            self._label(c + 1.12 * LENGTH * unit(a + d), f"{x.angle:.1f}°")
         self.viewer.render()
 
-    def _label(self, pos, text):
+    def _label(self, pos, text, selected=False):
         from vtkmodules.vtkRenderingCore import vtkBillboardTextActor3D
 
         t = vtkBillboardTextActor3D()
@@ -361,7 +396,7 @@ class AnglePanel(QWidget):
         p = t.GetTextProperty()
         p.SetFontSize(24)
         p.SetBold(True)
-        p.SetColor(1.0, 1.0, 1.0)
+        p.SetColor(*((1.0, 0.85, 0.3) if selected and len(self.sites) > 1 else (1.0, 1.0, 1.0)))
         p.SetJustificationToCentered()
         t.PickableOff()
         self.viewer.ren.AddActor(t)
