@@ -2,6 +2,7 @@ import os
 import tempfile
 
 import numpy as np
+import pytest
 
 from proview.alignment import FixedTarget, auto_align, best_fit, kabsch, make_matrix
 from proview.mesh import Mesh, load_stl, save_stl, transform_points
@@ -730,3 +731,48 @@ def test_inspect_finds_and_repairs():
     rep = analyze(cap)
     assert rep.count("edge") == 1 and rep.count("hole") == 1, rep.summary
     assert analyze(repair_all(cap)).count("edge") == 1
+
+
+@pytest.mark.parametrize("tilt", [0, 12, 28])
+def test_angle_tool_reads_axis_and_view_angle(tilt):
+    """The angle tool finds a tilted scan body's axis without a library; the angle to a view
+    direction is right, does not depend on the line's sign, and follows the model."""
+    from proview.angle_tool import angle_between, read_scan_body, tube, with_angle
+
+    a = np.radians(tilt)
+    R = np.array([[np.cos(a), 0, np.sin(a)], [0, 1, 0], [-np.sin(a), 0, np.cos(a)]])
+    th = np.linspace(0, 2 * np.pi, 64, endpoint=False)
+    z = np.linspace(0, 9, 37)
+    V = np.array([[2 * np.cos(t), 2 * np.sin(t), h] for h in z for t in th])
+    F = []
+    for k in range(len(z) - 1):
+        for i in range(64):
+            p, q = k * 64 + i, k * 64 + (i + 1) % 64
+            F += [(p, q, p + 64), (q, q + 64, p + 64)]
+    V += np.random.default_rng(0).normal(0, 0.01, V.shape)
+
+    class M:
+        mesh = Mesh(V @ R.T, np.array(F))
+        matrix = np.eye(4)
+
+        def world_geometry(self):
+            return (self.mesh.vertices,)
+
+    m = M()
+    s = read_scan_body(m, R @ np.array([0, -2.0, 6.0]), np.array([0, 0, 1.0]))
+    axis = R @ np.array([0, 0, 1.0])
+    assert angle_between(s.axis, axis) < 1.0 and s.axis @ axis > 0
+    assert abs(s.diameter - 4) < 0.1
+    assert np.linalg.norm(s.centre - R @ np.array([0, 0, 6.0])) < 0.15
+    s.view = [0, 0, -1.0]  # seen from below: the same line
+    assert abs(s.angle - tilt) < 1.0 and s.view[2] > 0
+    s.view = with_angle(s.axis, [0, 1.0, 0.2], 17)
+    assert abs(s.angle - 17) < 1e-6 and s.view[1] > 0.2
+    m.matrix = np.eye(4)
+    m.matrix[:3, :3] = R
+    m.matrix[:3, 3] = [5, 0, 0]
+    assert abs(s.angle - 17) < 1e-6 and angle_between(s.axis, R @ axis) < 1.0
+    tv, tf = tube(np.zeros(3), np.array([0, 0, 10.0]), 1.0)
+    from proview.model_builder import signed_volume
+
+    assert 30 < signed_volume(tv, tf) < 31.5

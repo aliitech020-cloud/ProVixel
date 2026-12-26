@@ -117,6 +117,10 @@ class MainWindow(QMainWindow):
                                           lambda: self._tools_changed(),
                                           lambda text: self.statusBar().showMessage(text))
         self.stack.addWidget(_scrolled(self.inspect_panel))
+        from .angle_tool import AnglePanel
+
+        self.angle_panel = AnglePanel(self.viewer, lambda text: self.statusBar().showMessage(text))
+        self.stack.addWidget(_scrolled(self.angle_panel))
         self.builder_panel = BuilderPanel(lambda: self._selected_models(),
                                           lambda src, mesh, part, first: self._add_built(src, mesh, part, first),
                                           lambda text: self.statusBar().showMessage(text),
@@ -209,6 +213,8 @@ class MainWindow(QMainWindow):
                                    checkable=True, icon_name="implant")
         self.a_inspect = self._act("Inspect: find holes and mesh errors", self._toggle_inspect, "N",
                                    checkable=True, icon_name="inspect")
+        self.a_angle = self._act("Angle: scan body direction and angle from the view", self._toggle_angle, "G",
+                                 checkable=True, icon_name="angle")
         self.a_section = self._act(tr("tool_section"), self._toggle_section, "S", checkable=True,
                                    icon_name="section")
         grp = QActionGroup(self)
@@ -221,9 +227,10 @@ class MainWindow(QMainWindow):
         grp.addAction(self.a_repair)
         grp.addAction(self.a_implant)
         grp.addAction(self.a_inspect)
+        grp.addAction(self.a_angle)
         mt = mb.addMenu(tr("menu_tools"))
         for a in (self.a_cut, self.a_align, self.a_section, self.a_orient, self.a_repair, self.a_builder, self.a_survey,
-                  self.a_implant, self.a_inspect, a_merge):
+                  self.a_implant, self.a_inspect, self.a_angle, a_merge):
             mt.addAction(a)
 
         a_help = self._act(tr("shortcuts"), lambda: QMessageBox.information(self, tr("shortcuts"), tr("shortcut_text")),
@@ -262,7 +269,8 @@ class MainWindow(QMainWindow):
                          (a_merge, tr("tile_merge"))]),
             ("EDIT", [(self.a_repair, tr("tile_repair"))]),
             ("ANALYZE", [(self.a_inspect, "Inspect"), (self.a_section, tr("tile_section")),
-                         (self.a_survey, tr("tile_survey")), (self.a_implant, "Implant")]),
+                         (self.a_survey, tr("tile_survey")), (self.a_implant, "Implant"),
+                         (self.a_angle, "Angle")]),
             ("PRODUCE", [(self.a_builder, tr("tile_builder"))]),
         ]
         # view switches float under the navigation cube
@@ -779,6 +787,18 @@ class MainWindow(QMainWindow):
             if not self._any_panel_tool():
                 self.tools_dock.hide()
 
+    def _toggle_angle(self, on):
+        if on:
+            self.align.stop_picking()
+            self.stack.setCurrentWidget(self.angle_panel._scroll)
+            self.tools_dock.setWindowTitle("Angle")
+            self.tools_dock.show()
+            self.angle_panel.set_active(True)
+        else:
+            self.angle_panel.set_active(False)
+            if not self._any_panel_tool():
+                self.tools_dock.hide()
+
     def _survey_changed(self):
         if hasattr(self, "survey_panel"):
             self.survey_panel.refresh()
@@ -799,7 +819,7 @@ class MainWindow(QMainWindow):
     def _any_panel_tool(self):
         return any(a.isChecked() for a in (self.a_align, self.a_section, self.a_orient,
                                            self.a_builder, self.a_survey, self.a_repair, self.a_implant,
-                                           self.a_inspect))
+                                           self.a_inspect, self.a_angle))
 
     def _toggle_builder(self, on):
         if on:
@@ -1056,7 +1076,7 @@ class MainWindow(QMainWindow):
 
     def _clear_scene_now(self):
         for a in (self.a_align, self.a_section, self.a_orient, self.a_repair, self.a_survey, self.a_builder,
-                  self.a_implant, self.a_inspect):
+                  self.a_implant, self.a_inspect, self.a_angle):
             if a.isChecked():
                 a.setChecked(False)
         self.cut.cancel()

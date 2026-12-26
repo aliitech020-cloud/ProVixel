@@ -143,6 +143,19 @@ def _selftest_implant(win, app, root):
     assert ip.matches and ip.matches[0].score > 0.6, "implant: scan body not identified"
     assert "Straight" in ip.result_lbl.text(), "implant: unexpected suggestion"
     win.a_implant.setChecked(False)
+    # the angle tool on the same scan body
+    win.a_angle.setChecked(True)
+    ap = win.angle_panel
+    ap.clicked(m, np.array([-2.0, 0.0, 8.0]))
+    assert ap.site is not None and ap.site.axis[2] > 0.999, "angle: scan body axis not found"
+    ap.look_along(np.array([np.sin(np.radians(20)), 0.0, np.cos(np.radians(20))]))
+    ap.from_view()
+    assert abs(ap.site.angle - 20) < 1.5, f"angle: {ap.site.angle}"
+    ap.angle.setValue(15.0)
+    assert abs(ap.site.angle - 15) < 0.1 and ap.site.view[0] > 0.2, "angle: exact angle"
+    assert ap.overlay.actors
+    win.a_angle.setChecked(False)
+    assert not ap.overlay.actors
 
 
 def _selftest_inspect(win):

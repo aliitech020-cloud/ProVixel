@@ -57,6 +57,8 @@ _ICONS = {
                f'<path d="M12 9v2" stroke="{ACCENT}"/>',
     "inspect": '<circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.300 15.300 21 21"/>'
                f'<path d="M10.500 6.800v4.300" stroke="{RED}" stroke-width="2"/><circle cx="10.5" cy="13.9" r=".6" fill="{RED}" stroke="{RED}"/>',
+    "angle": f'<path d="M6 20V3" stroke="{GREEN}" stroke-width="2.4"/><path d="M6 20 18.500 7" stroke="{ACCENT}" stroke-width="2.4"/>'
+             '<path d="M6 9.500a10.500 10.500 0 0 1 7.300 3"/><path d="M4 20h16"/>',
     "history": '<path d="M3.5 12a8.5 8.5 0 1 0 2.5-6"/><path d="M3 4.5V9h4.5"/>'
                f'<path d="M12 7.5V12l3 2" stroke="{ACCENT}"/>',
     "settings": '<circle cx="12" cy="12" r="3"/>'
