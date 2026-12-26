@@ -287,8 +287,10 @@ class Viewer(QVTKRenderWindowInteractor):
         self.render()
 
     def render(self):
+        self._keep_outside(self.ren)
         self.ren.ResetCameraClippingRange()
         for r in self.split_renderers:
+            self._keep_outside(r)
             r.ResetCameraClippingRange()
         self.rw.Render()
 
@@ -370,9 +372,36 @@ class Viewer(QVTKRenderWindowInteractor):
         cam.SetViewUp(*up)
 
     def set_parallel(self, on: bool):
+        """Parallel view (parallel things look parallel) or perspective; the model keeps its size."""
         for r in [self.ren] + self.split_renderers:
-            r.GetActiveCamera().SetParallelProjection(on)
+            cam = r.GetActiveCamera()
+            if bool(cam.GetParallelProjection()) == bool(on):
+                continue
+            half = np.tan(np.radians(cam.GetViewAngle()) / 2)
+            if on:
+                cam.SetParallelScale(cam.GetDistance() * half)
+            else:
+                self._set_distance(cam, cam.GetParallelScale() / half)
+            cam.SetParallelProjection(on)
         self.render()
+
+    @staticmethod
+    def _set_distance(cam, dist):
+        cam.SetPosition(*(np.array(cam.GetFocalPoint()) - dist * np.array(cam.GetDirectionOfProjection())))
+
+    def _keep_outside(self, r):
+        """In the parallel view the camera's distance does not show, but what lies behind the camera is
+        cut off: keep it well away from the scene."""
+        cam = r.GetActiveCamera()
+        if not cam.GetParallelProjection():
+            return
+        b = np.array(r.ComputeVisiblePropBounds())
+        if b[0] > b[1]:  # nothing visible
+            return
+        lo, hi = b[::2], b[1::2]
+        need = 4 * np.linalg.norm(hi - lo) + np.linalg.norm((lo + hi) / 2 - np.array(cam.GetFocalPoint()))
+        if cam.GetDistance() < need:
+            self._set_distance(cam, 1.5 * need)
 
     # ----------------------------------------------------------- split view
     @property

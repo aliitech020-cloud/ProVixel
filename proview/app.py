@@ -199,8 +199,10 @@ class MainWindow(QMainWindow):
         mv.addAction(self.a_colors)
         self.a_flat = self._act(tr("flat_view"), self._toggle_flat, "H", checkable=True, icon_name="flat")
         mv.addAction(self.a_flat)
-        a_par = self._act(tr("parallel"), self.viewer.set_parallel, checkable=True)
-        mv.addAction(a_par)
+        self.a_parallel = self._act(tr("parallel"), self._toggle_parallel, checkable=True)
+        self.a_parallel.setChecked(str(self.settings.value("parallel_view", "true")).lower() == "true")
+        self.viewer.set_parallel(self.a_parallel.isChecked())
+        mv.addAction(self.a_parallel)
 
         self.a_cut = self._act(tr("tool_cut"), lambda: self.open_repair("cut"), "X", icon_name="cut")
         self.a_align = self._act(tr("tool_align"), self._toggle_align, "A", checkable=True, icon_name="align")
@@ -603,6 +605,10 @@ class MainWindow(QMainWindow):
         for m in self.viewer.models:
             m.set_edges(on)
         self.viewer.render()
+
+    def _toggle_parallel(self, on):
+        self.settings.setValue("parallel_view", "true" if on else "false")
+        self.viewer.set_parallel(on)
 
     def _toggle_flat(self, on):
         for m in self.viewer.models:

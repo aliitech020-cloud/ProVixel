@@ -176,7 +176,7 @@ _STRINGS = {
     "tile_edges": ("Edges", "حواف"),
     "tile_fit": ("Fit", "ملاءمة"),
     "wireframe": ("Show edges", "إظهار الحواف"),
-    "parallel": ("Orthographic projection", "إسقاط متعامد"),
+    "parallel": ("Parallel view (no perspective)", "إسقاط متعامد"),
     "tool_cut": ("Cut", "قطع"),
     "tool_align": ("Alignment", "محاذاة"),
     "shortcuts": ("Shortcuts", "اختصارات"),

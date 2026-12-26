@@ -151,6 +151,12 @@ def _selftest_implant(win, app, root):
     ap.look_along(np.array([np.sin(np.radians(20)), 0.0, np.cos(np.radians(20))]))
     ap.from_view()
     assert abs(ap.site.angle - 20) < 0.5, f"angle: {ap.site.angle}"
+    # in the parallel view the second cylinder is seen exactly end-on
+    from .selection import project
+
+    assert win.viewer.ren.GetActiveCamera().GetParallelProjection(), "the parallel view is not on"
+    ends = project(win.viewer.ren, np.array([ap.site.centre, ap.site.centre + 25 * ap.site.view]))[:, :2]
+    assert np.linalg.norm(ends[0] - ends[1]) < 1.0, f"angle: not end-on {ends}"
     ap.angle.setValue(15.0)
     assert abs(ap.site.angle - 15) < 0.1 and ap.site.view[0] > 0.2, "angle: exact angle"
     assert ap.overlay.actors

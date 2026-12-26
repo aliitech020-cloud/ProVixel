@@ -188,7 +188,8 @@ class InspectPanel(QWidget):
         new_dist = min(dist, 40.0)
         cam.SetFocalPoint(*pos)
         cam.SetPosition(*(pos + d / dist * new_dist))
-        self.viewer.ren.ResetCameraClippingRange()
+        if cam.GetParallelProjection():
+            cam.SetParallelScale(min(cam.GetParallelScale(), 11.0))
         self.viewer.render()
 
     def repair(self):
