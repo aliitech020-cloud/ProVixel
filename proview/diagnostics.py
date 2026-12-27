@@ -314,6 +314,8 @@ def _selftest_inspect(win):
     win.model_list.setCurrentRow(len(win.viewer.models) - 1)
     win.a_inspect.setChecked(True)
     ip = win.inspect_panel
+    assert not ip.pins.actors and not ip.entries, "inspect: pins before Analyze"
+    ip.run()
     assert any(iss.kind == "hole" for mm, iss, _p in ip.entries if mm is model), "inspect: hole not found"
     assert ip.pins.actors, "inspect: no pins"
     ip.list.setCurrentRow(0)

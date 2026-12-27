@@ -1,10 +1,13 @@
 """'Perfect hole' box: click the wall or edge of a round hole, see the new cylinder, press Apply."""
 from __future__ import annotations
 
+import traceback
+
 import numpy as np
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QDoubleSpinBox,
     QGridLayout,
     QGroupBox,
@@ -15,8 +18,9 @@ from PySide6.QtWidgets import (
 )
 
 from .angle_tool import tube
+from .diagnostics import log
 from .mesh import transform_points
-from .perfect_hole import Hole, HoleError, find_hole, make_perfect, smallest_clean_radius
+from .perfect_hole import Hole, HoleError, find_hole, has_floor, make_perfect, smallest_clean_radius
 from .selection import display_ray, pick_mesh
 
 
@@ -85,8 +89,11 @@ class HoleBox(QGroupBox):
         self.diameter.valueChanged.connect(lambda v: self._set_diameter(v))
         row.addWidget(self.diameter, 1)
         lay.addLayout(row)
+        self.through = QCheckBox("Cut right through")
+        self.through.setToolTip("On: open to the other side. Off: a hole with a floor keeps its floor")
+        lay.addWidget(self.through)
         grid = QGridLayout()
-        self.buttons = []
+        self.buttons = [self.through]
         for i, (text, fn, tip) in enumerate([
             ("Smallest clean size", self.fit, "The smallest diameter that removes all of the damaged wall"),
             ("Axis from view", self.axis_from_view, "If the cylinder leans: look straight down the hole, then press"),
@@ -212,15 +219,16 @@ class HoleBox(QGroupBox):
             self.viewer.render()
             return
         self.model, self.hole, self._mesh, self._click = model, found, model.mesh, np.asarray(click)
+        self.through.setChecked(not has_floor(model.mesh, found))
         self.fit()
 
     def fit(self):
         if self.hole is None:
             return
-        r = self._busy(lambda: smallest_clean_radius(self._mesh, self.hole))
+        r = self._busy(lambda: smallest_clean_radius(self._mesh, self.hole, self.through.isChecked()))
         if r is None:
-            text = ("The old wall cannot be removed cleanly along this axis. Look straight down the hole and press "
-                    "'Axis from view', or change the diameter.")
+            text = ("The edge around this hole is thin or torn. Check the diameter and the direction; Apply cuts it "
+                    "anyway and closes the gaps beside the new wall.")
         else:
             self.hole.radius = r
             text = f"Ø {2 * r:.2f} mm is the smallest size without remains of the old wall."
@@ -249,13 +257,23 @@ class HoleBox(QGroupBox):
             return
         m, h = self.model, self.hole
         try:
-            new, info = self._busy(lambda: make_perfect(m.mesh, h))
+            new, info = self._busy(lambda: make_perfect(m.mesh, h, self.through.isChecked()))
         except HoleError as exc:
-            self.info.setText(f"{exc}. Try a larger diameter, or press 'Smallest clean size'.")
+            self.info.setText(f"{exc}.")
+            self.status(str(exc))
+            return
+        except Exception as exc:  # noqa: BLE001 - nothing was changed
+            log("perfect hole: " + traceback.format_exc())
+            self.info.setText(f"The hole could not be cut ({exc}). The model was not changed; try a slightly "
+                              "different diameter.")
             return
         self.push_undo(m)
         m.set_mesh(new)
         text = f"New cylinder: Ø {2 * info['radius']:.2f} mm, {info['height']:.1f} mm high"
+        if info["gaps"]:
+            text += f"; {info['gaps']} gap(s) beside it closed"
+        if info["left"]:
+            text += "; a large opening next to it was left open"
         self.clear(text)
         self.on_change()
         self.viewer.render()

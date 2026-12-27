@@ -46,10 +46,19 @@ class BuildError(Exception):
 # ---------------------------------------------------------------------- loops
 def boundary_loops(faces: np.ndarray) -> list[list[int]]:
     """Ordered boundary loops, following the faces' edge direction."""
+    return trace_loops(open_edges(faces))
+
+
+def open_edges(faces: np.ndarray) -> np.ndarray:
+    """Directed edges (a, b) without a triangle on the other side."""
     e = np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]])
     key = e[:, 0].astype(np.int64) * (int(faces.max()) + 1) + e[:, 1]
     rkey = e[:, 1].astype(np.int64) * (int(faces.max()) + 1) + e[:, 0]
-    boundary = e[~np.isin(key, rkey)]
+    return e[~np.isin(key, rkey)]
+
+
+def trace_loops(boundary: np.ndarray) -> list[list[int]]:
+    """Chain directed edges into closed loops."""
     nxt: dict[int, list[int]] = {}
     for a, b in boundary:
         nxt.setdefault(int(a), []).append(int(b))

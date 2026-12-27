@@ -10,6 +10,7 @@ import numpy as np
 from scipy.optimize import least_squares
 
 from .mesh import Mesh
+from .model_builder import open_edges, trace_loops
 
 SIDES = 72
 SHARP = 0.03  # mm: width of the narrow bands next to the edges, so that they look square, not rounded
@@ -301,12 +302,6 @@ def _cut(v, col, f, radius, h, snap_to=0.12):
     return v, col, f, inside, on
 
 
-def _open(f):
-    from .model_builder import boundary_loops
-
-    return boundary_loops(f) if len(f) else []
-
-
 def _turns(q):
     a = np.arctan2(q[:, 1], q[:, 0])
     d = (np.roll(a, -1) - a + np.pi) % (2 * np.pi) - np.pi
@@ -327,6 +322,185 @@ def _zip(la, ta, lb, tb):
     return out
 
 
+def _ordered(v, lp, turn):
+    """A round edge as (vertex ids, angles) with rising angles, starting near angle 0."""
+    lp = lp if turn > 0 else lp[::-1]
+    a = np.arctan2(v[lp, 1], v[lp, 0]) % (2 * np.pi)
+    k = int(np.argmin(a))
+    return np.roll(lp, -k), np.maximum.accumulate(np.roll(a, -k))
+
+
+def _columns(radius):
+    ang = np.arange(SIDES) * 2 * np.pi / SIDES
+    return ang, radius * np.column_stack([np.cos(ang), np.sin(ang)])
+
+
+def _ring(v, col, radius, z, like):
+    """Add an exact circle at height ``z``: (v, colours, (ids, angles))."""
+    ang, xy = _columns(radius)
+    n = len(v)
+    v = np.vstack([v, np.column_stack([xy, np.full(SIDES, z)])])
+    if col is not None:
+        col = np.vstack([col, np.tile(col[like].mean(0), (SIDES, 1))])
+    return v, col, (np.arange(n, n + SIDES), ang)
+
+
+def _floor(v, col, ids, z, down):
+    v = np.vstack([v, [[0, 0, z]]])
+    if col is not None:
+        col = np.vstack([col, col[-1:]])
+    cap = np.column_stack([ids, np.roll(ids, -1), np.full(len(ids), len(v) - 1)])
+    return v, col, cap if down < 0 else cap[:, ::-1]
+
+
+def _wall(v, col, radius, bottom, top):
+    """Exact cylinder wall between two round edges (vertex ids, rising angles), facing the axis."""
+    h = 2 * np.pi * radius / SIDES
+    ang, xy = _columns(radius)
+    zb = np.interp(ang, bottom[1], v[bottom[0], 2], period=2 * np.pi)
+    zt = np.interp(ang, top[1], v[top[0], 2], period=2 * np.pi)
+    if (zt - zb).min() < 0.02:
+        raise HoleError("The two surfaces meet at this diameter; there is no room for a wall")
+    rows = int(np.clip(round(float((zt - zb).mean()) / (3 * h)), 1, 60))
+    edge = np.minimum(SHARP, (zt - zb) / 4)
+    levels = [zb + edge] + [zb + (zt - zb) * k / rows for k in range(1, rows)] + [zt - edge]
+    n = len(v)
+    rings = [bottom] + [(np.arange(n + k * SIDES, n + (k + 1) * SIDES), ang) for k in range(len(levels))] + [top]
+    v = np.vstack([v] + [np.column_stack([xy, z]) for z in levels])
+    if col is not None:
+        col = np.vstack([col, np.tile(col[np.concatenate([bottom[0], top[0]])].mean(0), (len(levels) * SIDES, 1))])
+    out = []
+    for a, b in zip(rings, rings[1:]):
+        out += _zip(a[0], a[1], b[0], b[1])
+    return v, col, np.array(out)[:, ::-1], float((zt - zb).mean())
+
+
+class _Track:
+    """An open edge laid out flat: x = distance along the cylinder's circumference, z = height."""
+
+    def __init__(self, v, lp, on, radius):
+        self.loop, self.radius = lp, radius
+        k = int(np.argmax(on[lp]))  # start on the cylinder
+        lp = np.roll(lp, -k)
+        a = np.arctan2(v[lp, 1], v[lp, 0])
+        good = on[lp]
+        # steps between points on the cylinder; excursions away from it count as one step
+        idx = np.flatnonzero(good)
+        step = (np.diff(np.append(a[idx], a[idx[0]])) + np.pi) % (2 * np.pi) - np.pi
+        ends = np.append(idx[1:], len(lp))
+        for j, (p, q) in enumerate(zip(idx, ends)):
+            if q - p > 1 and np.linalg.norm(v[lp[p:q], :2], axis=1).max() < radius + 1.5:
+                b = np.append(a[p:q], a[q % len(lp)])  # torn edge that follows the hole around
+                step[j] = ((np.diff(b) + np.pi) % (2 * np.pi) - np.pi).sum()
+        self.turn = int(np.round(step.sum() / (2 * np.pi)))
+        self.runs = [lp[p + 1:q] for p, q in zip(idx, ends)]
+        self.ids = lp[idx]
+        self.x = radius * (a[idx[0]] + np.append(0, np.cumsum(step)[:-1]))
+        self.z = v[self.ids, 2]
+        self.step = step
+        self.low, self.high = float(self.z.min()), float(self.z.max())
+        self.level = float(self.z.mean())
+
+    @classmethod
+    def ring(cls, v, ids, radius, turn):
+        return cls(v, ids if turn > 0 else ids[::-1], np.ones(len(v), bool), radius)
+
+    def close_gaps(self, v, col, h):
+        """Replace the torn stretches by lines on the cylinder; returns the holes this leaves beside them."""
+        ids, xs, holes = [], [], []
+        n = len(self.ids)
+        for j in range(n):
+            a, b = int(self.ids[j]), int(self.ids[(j + 1) % n])
+            ids.append(a)
+            xs.append(self.x[j])
+            run = self.runs[j]
+            if not len(run):
+                continue
+            k = max(int(np.ceil(abs(self.step[j]) * self.radius / h)) - 1, 0)
+            new = []
+            if k or a != b:
+                t = np.arange(1, k + 1) / (k + 1)
+                ang = (self.x[j] / self.radius) + t * self.step[j]
+                z = v[a, 2] + t * (v[b, 2] - v[a, 2])
+                new = list(range(len(v), len(v) + k))
+                if k:
+                    v = np.vstack([v, np.column_stack([self.radius * np.cos(ang), self.radius * np.sin(ang), z])])
+                    if col is not None:
+                        col = np.vstack([col, np.tile((col[a] + col[b]) / 2, (k, 1))])
+                ids += new
+                xs += (ang * self.radius).tolist()
+            hole = [a] + run.tolist() + ([b] if a != b else []) + new[::-1]
+            if len(hole) >= 3:
+                holes.append(hole)
+        self.ids, self.x = np.array(ids), np.array(xs)
+        self.z = v[self.ids, 2]
+        return v, col, holes
+
+
+def _patch(v, col, radius, ids, flat):
+    """Fill a closed line on the unrolled cylinder with wall. ``ids`` may name a vertex twice (at a seam)."""
+    from .heal import patch_loop
+    from .repair import _is_disk_patch, _patch_delaunay
+
+    n = len(ids)
+    if n < 3:
+        return v, col, np.zeros((0, 3), dtype=np.int64)
+    p = np.column_stack([flat, np.zeros(n)])
+    got = None
+    for constrained in (True, False):
+        try:
+            new, tris = _patch_delaunay(p, np.arange(n), constrained)
+        except Exception:  # noqa: BLE001 - also "nothing returned"
+            continue
+        if _is_disk_patch(tris, np.arange(n)):
+            got = new, tris
+            break
+    if got is None and n <= 700:
+        got = patch_loop(p, refine=False)
+    if got is None:
+        c = p.mean(0)[None]
+        got = c, np.column_stack([np.arange(n), np.roll(np.arange(n), -1), np.full(n, n)])
+    new, tris = got
+    tris = np.asarray(tris, dtype=np.int64).reshape(-1, 3)
+    # the patch must run against the direction of the edge it is joined to
+    if any(((tris[:, i] == 0) & (tris[:, (i + 1) % 3] == 1)).any() for i in range(3)):
+        tris = tris[:, ::-1]
+    ang = new[:, 0] / radius
+    m = len(v)
+    v = np.vstack([v, np.column_stack([radius * np.cos(ang), radius * np.sin(ang), new[:, 1]])])
+    if col is not None:
+        col = np.vstack([col, np.tile(col[ids].mean(0), (len(new), 1))])
+    tris = np.concatenate([ids, m + np.arange(len(new))])[tris]
+    good = (tris[:, 0] != tris[:, 1]) & (tris[:, 1] != tris[:, 2]) & (tris[:, 2] != tris[:, 0])
+    return v, col, tris[good]
+
+
+def _between(v, col, radius, low, high):
+    """Wall between a lower and an upper edge that go once around, however uneven they are."""
+    if (np.diff(low.x) > -1e-9).all() and (np.diff(high.x) < 1e-9).all():
+        try:
+            return _wall(v, col, radius, _ordered(v, low.ids, 1), _ordered(v, high.ids, -1))
+        except HoleError:
+            pass
+    # open the ring at the shortest line between both edges and fill it as one flat patch
+    turn = 2 * np.pi * radius
+    d = (low.x[:, None] - high.x[None, :] + turn / 2) % turn - turn / 2
+    i, j = np.unravel_index(np.argmin(d ** 2 + (low.z[:, None] - high.z[None, :]) ** 2), d.shape)
+
+    def cut_open(t, k, sign):
+        ids = np.append(np.roll(t.ids, -k), t.ids[k])
+        x = np.append(np.append(t.x[k:], t.x[:k] + sign * turn), t.x[k] + sign * turn)
+        return ids, x, v[ids, 2]
+
+    li, lx, lz = cut_open(low, i, 1)
+    hi, hx, hz = cut_open(high, j, -1)
+    hx = hx - hx[0] + lx[-1] - d[i, j]
+    ids = np.concatenate([li, hi])
+    flat = np.column_stack([np.concatenate([lx, hx]), np.concatenate([lz, hz])])
+    v, col, w = _patch(v, col, radius, ids, flat)
+    return v, col, w, float(high.z.mean() - low.z.mean())
+
+
 class _Work:
     """The part of the model around the hole, in the hole's own directions."""
 
@@ -341,19 +515,30 @@ class _Work:
         vm = np.zeros(len(v), bool)
         vm[mesh.faces[near].ravel()] = True
         self.near = vm[mesh.faces].any(1)  # and one more ring, whose outer edges stay as they are
-        self.used, inv = np.unique(mesh.faces[self.near], return_inverse=True)
+        faces = mesh.faces if self.sign > 0 else mesh.faces[:, ::-1]
+        border = open_edges(faces).astype(np.int64)  # of the whole model: openings may reach out of this part
+        self.used = np.unique(np.concatenate([faces[self.near].ravel(), border.ravel()]))
         self.v = v[self.used]
-        self.f = inv.reshape(-1, 3)
-        if self.sign < 0:
-            self.f = self.f[:, ::-1]
+        self.f = np.searchsorted(self.used, faces[self.near])
+        border = np.searchsorted(self.used, border)
+        local = open_edges(self.f).astype(np.int64)
+        big = 1 << 32
+        self.cut_line = local[~np.isin(local[:, 0] * big + local[:, 1], border[:, 0] * big + border[:, 1])]
+        self.beyond = border[~np.isin(border[:, 0] * big + border[:, 1], local[:, 0] * big + local[:, 1])]
         self.col = None if mesh.colors is None else mesh.colors[self.used].astype(float)
         self.old_edges = self._edge_set(self.f)
 
-    @staticmethod
-    def _edge_set(f):
-        return {frozenset(e) for lp in _open(f) for e in zip(lp, lp[1:] + lp[:1])}
+    def _open(self, f):
+        """Open edges of the model as loops when its part around the hole consists of ``f``."""
+        e = open_edges(f).astype(np.int64)
+        big = 1 << 32
+        e = e[~np.isin(e[:, 0] * big + e[:, 1], self.cut_line[:, 0] * big + self.cut_line[:, 1])]
+        return trace_loops(np.vstack([e, self.beyond]))
 
-    def build(self, radius):
+    def _edge_set(self, f):
+        return {frozenset(e) for lp in self._open(f) for e in zip(lp, lp[1:] + lp[:1])}
+
+    def build(self, radius, through=None):
         """(v, colours, faces) with the new wall; HoleError when the old wall is not gone at this radius."""
         from scipy.sparse import coo_matrix
         from scipy.sparse.csgraph import connected_components
@@ -363,7 +548,7 @@ class _Work:
         v, col, f, _in, _on = _cut(v, col, f, radius + SHARP, h, 0.05)
         v, col, f, inside, on = _cut(v, col, f, radius, h)
         rims = []
-        for lp in _open(f[~inside]):
+        for lp in self._open(f[~inside]):
             lp = np.array(lp)
             turn, path = _turns(v[lp])
             if on[lp].all() and abs(abs(turn) - 1) < 0.1 and path < 1.06:
@@ -388,7 +573,7 @@ class _Work:
                 own = np.isin(lab[g[:, 0]], np.unique(lab[rim[2]])) if len(g) else np.zeros(0, bool)
                 if own.any() and axis_dist[own].min() < 0.2 * radius:
                     deep.append((float(np.abs(v[g[own]][:, :, 2] - rim[0]).max()), rim))
-            if deep:
+            if deep and not through:
                 chosen = [max(deep, key=lambda x: x[0])[1]]
         else:
             if not rims:
@@ -424,55 +609,156 @@ class _Work:
                 for x in extra - self.old_edges):
             raise HoleError("Parts of the old wall are still outside this diameter")
 
-        ang = np.arange(SIDES) * 2 * np.pi / SIDES
-        ring_xy = radius * np.column_stack([np.cos(ang), np.sin(ang)])
-
-        def ordered(lp, turn):
-            lp = lp if turn > 0 else lp[::-1]
-            a = np.arctan2(v[lp, 1], v[lp, 0]) % (2 * np.pi)
-            k = int(np.argmin(a))
-            lp, a = np.roll(lp, -k), np.roll(a, -k)
-            return lp, np.maximum.accumulate(a)
-
+        end = None
         if len(chosen) == 2:
-            bottom, top = ordered(chosen[0][2], chosen[0][1]), ordered(chosen[1][2], chosen[1][1])
+            bottom, top = _ordered(v, chosen[0][2], chosen[0][1]), _ordered(v, chosen[1][2], chosen[1][1])
         else:
-            one = ordered(chosen[0][2], chosen[0][1])
-            base = len(v)
-            v = np.vstack([v, np.column_stack([ring_xy, np.full(SIDES, z1)])])
-            if col is not None:
-                col = np.vstack([col, np.tile(col[one[0]].mean(0), (SIDES, 1))])
-            end = (np.arange(base, base + SIDES), ang)
+            one = _ordered(v, chosen[0][2], chosen[0][1])
+            v, col, end = _ring(v, col, radius, z1, one[0])
             bottom, top = (end, one) if down < 0 else (one, end)
-        zb = np.interp(ang, bottom[1], v[bottom[0], 2], period=2 * np.pi)
-        zt = np.interp(ang, top[1], v[top[0], 2], period=2 * np.pi)
-        if (zt - zb).min() < 0.02:
-            raise HoleError("The two surfaces meet at this diameter; there is no room for a wall")
-        rows = int(np.clip(round(float((zt - zb).mean()) / (3 * h)), 1, 60))
-        low, tall = zb + 0.0, zt - zb
-        edge = np.minimum(SHARP, tall / 4)
-        levels = [low + edge] + [low + tall * k / rows for k in range(1, rows)] + [zt - edge]
-        rings, base = [bottom], len(v)
-        add = [np.column_stack([ring_xy, z]) for z in levels]
-        for k in range(len(add)):
-            rings.append((np.arange(base + k * SIDES, base + (k + 1) * SIDES), ang))
-        rings.append(top)
-        wall = []
-        for a, b in zip(rings, rings[1:]):
-            wall += _zip(a[0], a[1], b[0], b[1])
-        v = np.vstack([v] + add)
-        if col is not None:
-            col = np.vstack([col, np.tile(col[np.concatenate([bottom[0], top[0]])].mean(0), (len(add) * SIDES, 1))])
-        wall = np.array(wall)[:, ::-1]  # facing the axis
-        if len(chosen) == 1 and floor:
-            v = np.vstack([v, [[0, 0, z1]]])
-            if col is not None:
-                col = np.vstack([col, col[-1:]])
-            i = end[0]
-            cap = np.column_stack([i, np.roll(i, -1), np.full(SIDES, len(v) - 1)])
-            wall = np.vstack([wall, cap if down < 0 else cap[:, ::-1]])
-        self.info = {"radius": radius, "through": len(chosen) == 2, "height": float((zt - zb).mean())}
+        v, col, wall, height = _wall(v, col, radius, bottom, top)
+        if end is not None and floor:
+            v, col, cap = _floor(v, col, end[0], z1, down)
+            wall = np.vstack([wall, cap])
+        self.info = {"radius": radius, "through": len(chosen) == 2, "height": height, "gaps": 0, "left": 0}
         return v, col, np.vstack([f, wall])
+
+    def force(self, radius, through=None):
+        """Like build(), but always cuts: where the surface around the hole is torn, thin, or the cylinder
+        comes out at the side, the wall is built as far as there is material and the gaps next to it are
+        closed."""
+        from scipy.sparse import coo_matrix
+        from scipy.sparse.csgraph import connected_components
+
+        h = 2 * np.pi * radius / SIDES
+        v, col, f = _refine(self.v, self.col, self.f, radius, h)
+        v, col, f, _in, _on = _cut(v, col, f, radius + SHARP, h, 0.05)
+        v, col, f, inside, on = _cut(v, col, f, radius, h)
+
+        def pieces(g):
+            e = np.concatenate([g[:, [0, 1]], g[:, [1, 2]]])
+            return connected_components(coo_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), shape=(len(v),) * 2),
+                                        directed=False)[1]
+
+        # 1. which of the edges cut on the cylinder belong to this hole
+        rims, others = [], []
+        for lp in self._open(f[~inside]):
+            lp = np.array(lp)
+            if on[lp].sum() < 2:
+                continue
+            t = _Track(v, lp, on, radius)
+            (rims if abs(t.turn) == 1 else others).append(t)
+        rims.sort(key=lambda t: t.level)
+        pairs = [(a, b) for a, b in zip(rims, rims[1:]) if a.turn > 0 > b.turn]
+        g = f[inside]
+        lab = pieces(g) if len(g) else np.zeros(len(v), int)
+        dist = _axis_range(v[g][:, :, :2])[0] if len(g) else np.zeros(0)
+        floor = None
+        if pairs:
+            chosen = list(min(pairs, key=lambda q: (round(max(q[0].low, -q[1].high, 0.0), 2),
+                                                    abs(q[0].level + q[1].level))))
+            deep = []
+            for t in chosen:
+                own = np.isin(lab[g[:, 0]], np.unique(lab[t.loop[on[t.loop]]])) if len(g) else np.zeros(0, bool)
+                if own.any() and dist[own].min() < 0.2 * radius:
+                    deep.append((float(np.abs(v[g[own]][:, :, 2] - t.level).max()), t))
+            if deep and not through:
+                if max(deep, key=lambda x: x[0])[0] < 0.4:
+                    raise HoleError("This cylinder only touches the floor of the hole. Use a larger diameter, or tick "
+                                    "'Cut right through'")
+                chosen = [max(deep, key=lambda x: x[0])[1]]
+        else:
+            chosen = [min(rims, key=lambda t: abs(t.level))] if rims else []
+        lo = min([t.low for t in chosen] + [0.0]) - 0.3
+        hi = max([t.high for t in chosen] + [0.0]) + 0.3
+        for _ in range(3):
+            for t in [t for t in others if t.low < hi and t.high > lo]:
+                others.remove(t)
+                chosen.append(t)
+                lo, hi = min(lo, t.low), max(hi, t.high)
+        if not chosen:
+            raise HoleError("The cylinder does not cut the model here")
+
+        # 2. remove the old wall: what hangs on these edges, and loose scraps between them
+        touched = np.concatenate([t.loop[on[t.loop]] for t in chosen])
+        drop = np.zeros(len(f), bool)
+        drop[inside] = np.isin(lab[g[:, 0]], np.unique(lab[touched])) if len(g) else False
+        z, far = v[f][:, :, 2], np.linalg.norm(v[f][:, :, :2], axis=2).max(1)
+        lone = len(chosen) == 1 and abs(chosen[0].turn) == 1
+        if not lone:
+            drop |= inside & (z.min(1) >= lo) & (z.max(1) <= hi)
+        old = v[f[drop]] if drop.any() else np.zeros((1, 3, 3))
+        out = np.flatnonzero(~inside)
+        lab2 = pieces(f[out])[f[out][:, 0]]
+        size = np.zeros(lab2.max() + 1)
+        np.maximum.at(size, lab2, far[out])
+        scrap = (size[lab2] < radius + 0.8) & (z[out].min(1) >= lo) & (z[out].max(1) <= hi)
+        drop[out[scrap]] = True
+        f = f[~drop]
+
+        # 3. every edge now open on the cylinder gets its part of the new wall
+        tracks, gaps = [], []
+        for lp in self._open(f):
+            lp = np.array(lp)
+            new = [frozenset(e) not in self.old_edges for e in zip(lp.tolist(), np.roll(lp, -1).tolist())]
+            if on[lp].sum() < 2 or not any(new):
+                continue
+            t = _Track(v, lp, on, radius)
+            v, col, holes = t.close_gaps(v, col, h)
+            gaps += holes
+            tracks.append(t)
+        parts, rims = [], sorted((t for t in tracks if abs(t.turn) == 1), key=lambda t: t.level)
+        flat = [t for t in tracks if t.turn == 0]
+        flat += [t for t in tracks if abs(t.turn) > 1]
+        heights, k, single = [], 0, None
+        while k < len(rims):
+            a = rims[k]
+            b = rims[k + 1] if k + 1 < len(rims) else None
+            if b is not None and a.turn > 0 > b.turn:
+                v, col, w, high = _between(v, col, radius, a, b)
+                parts.append(w)
+                heights.append(high)
+                k += 2
+            else:
+                single = a if single is None or abs(a.level) < abs(single.level) else single
+                k += 1
+        if single is not None and not heights:
+            down = -1.0 if single.turn < 0 else 1.0
+            depth = float((down * (old[:, :, 2] - single.level)).max()) if drop.any() else 0.0
+            floor = not through and _axis_range(old[:, :, :2])[0].min() < 0.2 * radius and depth >= 0.4
+            edge = v[single.ids, 2]
+            z1 = float((edge.min() if down < 0 else edge.max()) + down * 0.5)
+            z1 = min(z1, single.level - depth) if down < 0 else max(z1, single.level + depth)
+            v, col, end = _ring(v, col, radius, z1, single.ids)
+            other = _Track.ring(v, end[0], radius, 1 if down < 0 else -1)
+            pair = (other, single) if down < 0 else (single, other)
+            v, col, w, high = _between(v, col, radius, *pair)
+            parts.append(w)
+            heights.append(high)
+            if floor:
+                v, col, cap = _floor(v, col, end[0], z1, down)
+                parts.append(cap)
+        for t in flat:
+            v, col, w = _patch(v, col, radius, t.ids, np.column_stack([t.x, t.z]))
+            parts.append(w)
+            heights.append(float(np.ptp(t.z)))
+        f = np.vstack([f] + parts)
+
+        # 4. close the gaps between the old edge and the new round edge
+        from .repair import fill_hole
+
+        left = 0
+        for lp in gaps:
+            if np.linalg.norm(np.ptp(v[lp], axis=0)) > 2 * radius + 3.0:
+                left += 1  # a large opening of the model itself
+                continue
+            nv, nf, _c = fill_hole(v, f, np.array(lp))
+            if col is not None:
+                col = np.vstack([col, np.tile(col[lp].mean(0), (len(nv), 1))])
+            v, f = np.vstack([v, nv]), np.vstack([f, nf])
+        self.info = {"radius": radius, "through": floor is None or not floor, "height": max(heights, default=0.0),
+                     "gaps": len(gaps) - left, "left": left}
+        return v, col, f
 
     def put_back(self, v, col, f):
         n = len(self.used)
@@ -491,23 +777,74 @@ class _Work:
         return out.keep_faces(np.ones(out.n_faces, bool))
 
 
-def make_perfect(mesh: Mesh, hole: Hole) -> tuple[Mesh, dict]:
-    """Replace the wall of ``hole`` by an exact cylinder of its radius. Raises HoleError."""
+def make_perfect(mesh: Mesh, hole: Hole, through=None, force: bool = True) -> tuple[Mesh, dict]:
+    """Replace the wall of ``hole`` by an exact cylinder of its radius. ``through``: cut to the other side
+    even when the hole has a floor. ``force``: also where the surface around the hole is torn; otherwise
+    HoleError. info: radius, height, through, gaps (closed beside the new edge), left (large ones left)."""
     w = _Work(mesh, hole, hole.radius)
-    out = w.put_back(*w.build(hole.radius))
+    try:
+        return w.put_back(*w.build(hole.radius, through)), w.info
+    except HoleError:
+        if not force:
+            raise
+    mended, n = _mend(mesh, hole)
+    if n:
+        w = _Work(mended, hole, hole.radius)
+        try:
+            got = w.build(hole.radius, through)
+        except HoleError:
+            got = None
+        if got is not None:
+            w.info["gaps"] = n
+            return w.put_back(*got), w.info
+    got = w.force(hole.radius, through)
+    out = w.put_back(*got)
+    for _ in range(3):  # torn places that touched each other come apart into small openings
+        out, k = _mend(out, hole, size=4.0)
+        n += k
+        if not k:
+            break
+    w.info["gaps"] += n
     return out, w.info
 
 
-def smallest_clean_radius(mesh: Mesh, hole: Hole, more: float = 1.2, step: float = 0.05) -> float | None:
+def _mend(mesh, hole, beside=1.5, size=2.5):
+    """Fill the small openings around the hole (not the hole itself). Returns (mesh, how many)."""
+    from .repair import fill_holes, loop_size
+
+    F = frame(hole.axis)
+    loops = []
+    for lp in trace_loops(open_edges(mesh.faces)):
+        q = (mesh.vertices[lp] - hole.centre) @ F.T
+        d = np.linalg.norm(q[:, :2], axis=1)
+        if d.min() > hole.radius + beside or d.max() < hole.radius - 0.01 or np.abs(q[:, 2]).min() > 8.0:
+            continue
+        if loop_size(mesh.vertices, lp) < size and round(_turns(q)[0]) == 0:
+            loops.append(lp)
+    if not loops:
+        return mesh, 0
+    out, n, _ = fill_holes(mesh, only=loops)
+    return out, n
+
+
+def smallest_clean_radius(mesh: Mesh, hole: Hole, through=None, more: float = 1.2, step: float = 0.05) -> float | None:
     """The smallest radius, from the hole's own upwards, at which nothing of the old wall is left."""
+    start = max(hole.radius - 0.1, 0.2)
+    found = _smallest(mesh, hole, through, start, more, step)
+    if found is None:
+        mended, n = _mend(mesh, Hole(hole.centre, hole.axis, start + more / 2))
+        found = _smallest(mended, hole, through, start, more, step) if n else None
+    return found
+
+
+def _smallest(mesh, hole, through, start, more, step):
     from .heal import folded_faces, intersecting_faces
 
-    start = max(hole.radius - 0.1, 0.2)
     w = _Work(mesh, hole, start + more)
     first = None
     for r in np.arange(start, start + more, step):
         try:
-            v, _c, f = w.build(float(r))
+            v, _c, f = w.build(float(r), through)
         except HoleError:
             continue
         first = float(r) if first is None else first
@@ -516,3 +853,13 @@ def smallest_clean_radius(mesh: Mesh, hole: Hole, more: float = 1.2, step: float
         if not len(folded_faces(part)) and not len(intersecting_faces(part)):
             return round(float(r), 3)
     return None if first is None else round(first, 3)
+
+
+def has_floor(mesh: Mesh, hole: Hole, reach: float = 8.0) -> bool:
+    """Something closes the hole: a surface lies across its axis on the way out at either end."""
+    F = frame(hole.axis)
+    v = (mesh.vertices - hole.centre) @ F.T
+    t = v[mesh.faces]
+    lo, _ = _axis_range(t[:, :, :2])
+    z = t[:, :, 2]
+    return bool(((lo < 0.05 * hole.radius) & (z.min(1) < reach) & (z.max(1) > -reach)).any())

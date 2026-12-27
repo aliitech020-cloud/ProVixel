@@ -61,7 +61,7 @@ class Pins:
         from .base_planes import _polydata
 
         self.clear()
-        length, radius = 0.06 * diag, 0.012 * diag
+        length, radius = max(0.02 * diag, 0.8), max(0.0035 * diag, 0.13)
         sp = vtkSphereSource()
         sp.SetThetaResolution(14)
         sp.SetPhiResolution(10)
@@ -104,6 +104,7 @@ class InspectPanel(QWidget):
         self.pins = Pins(viewer)
         self.entries = []  # (model, issue)
         self.active = False
+        self.analyzed = False  # pins are shown only after Analyze, and only while they fit the model
 
         lay = QVBoxLayout(self)
         box = QGroupBox("Inspect")
@@ -115,7 +116,7 @@ class InspectPanel(QWidget):
         self.keep_edge = QCheckBox("Keep the scan's outer edge open")
         self.keep_edge.setChecked(True)
         self.keep_edge.setToolTip("An open scan's outer edge is shown in blue and is not filled by Repair all")
-        self.keep_edge.toggled.connect(lambda _on: self.run() if self.active else None)
+        self.keep_edge.toggled.connect(lambda _on: self.run() if self.analyzed else None)
         bl.addWidget(self.keep_edge)
         self.summary = QLabel("")
         self.summary.setWordWrap(True)
@@ -147,24 +148,35 @@ class InspectPanel(QWidget):
         self.tri = TriangleBox(viewer, get_models, push_undo, push_selection_undo, on_change, status,
                                self.keep_edge.isChecked)
         lay.addWidget(self.tri)
-        self.holes = HoleBox(viewer, get_models, push_undo, on_change, status, on_start=self.tri.stop)
+        self.holes = HoleBox(viewer, get_models, push_undo, on_change, status, on_start=self._start_hole)
         self.tri.on_start = self.holes.stop
         lay.addWidget(self.holes)
         lay.addStretch(1)
 
     def set_active(self, on):
         self.active = on
+        self.forget("Press Analyze to look for problems.")
         if on:
-            self.run()
             self.tri.set_enabled(True)
         else:
             self.tri.set_enabled(False)
             self.holes.stop()
-            self.pins.clear()
+
+    def forget(self, text):
+        """Drop the results: no pins, empty list."""
+        self.analyzed = False
+        self.list.clear()
+        self.entries, self._mesh_of, self._seen = [], [], []
+        self.fix_btn.setEnabled(False)
+        self.summary.setText(text)
+        self.pins.clear()
 
     def refresh(self):
         """The model or its selection changed elsewhere (undo, another model chosen)."""
         if self.active:
+            if self.analyzed and any(m.mesh is not mesh or m not in self.viewer.models
+                                     or not np.array_equal(m.matrix, M) for m, mesh, M in self._seen):
+                self.forget("The model was changed. Press Analyze to check it again.")
             self.tri.model_changed()
             self.holes.refresh()
 
@@ -177,6 +189,8 @@ class InspectPanel(QWidget):
             self.summary.setText("Select a model first.")
             self.pins.clear()
             return
+        self.analyzed = True
+        self._seen = [(m, m.mesh, m.matrix.copy()) for m in models]
         QApplication.setOverrideCursor(Qt.WaitCursor)
         items, texts, diag = [], [], 1.0
         try:
@@ -230,6 +244,10 @@ class InspectPanel(QWidget):
             self.tri.refresh()
         self.viewer.render()
 
+    def _start_hole(self):
+        self.tri.stop()
+        self.pins.clear()  # they would hide the hole
+
     def fix_one(self):
         row = self.list.currentRow()
         if not (0 <= row < len(self.entries)):
@@ -255,6 +273,7 @@ class InspectPanel(QWidget):
         self.status(text)
 
     def repair(self):
+        analyzed = self.analyzed
         models = self.get_models()
         if not models:
             return
@@ -267,5 +286,10 @@ class InspectPanel(QWidget):
                 m.set_mesh(fixed)
         finally:
             QApplication.restoreOverrideCursor()
+        again = analyzed
         self.on_change()
-        self.run()
+        if again:
+            self.run()
+        else:
+            self.summary.setText("Repaired. Press Analyze to check the model.")
+            self.status("Repaired")

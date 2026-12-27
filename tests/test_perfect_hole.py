@@ -106,5 +106,62 @@ def test_perfect_hole_refuses_when_the_old_wall_stays():
     mesh, M = _holed_plate(jag=0.2)
     before = mesh.vertices.copy()
     with pytest.raises(HoleError):
-        make_perfect(mesh, Hole(O, M[:, 2], 1.35))
+        make_perfect(mesh, Hole(O, M[:, 2], 1.35), force=False)
     assert (mesh.vertices == before).all()
+
+
+def _box(size, n=24):
+    g = np.linspace(-1, 1, n + 1)
+    A, B = (x.ravel() for x in np.meshgrid(g, g, indexing="ij"))
+    i = np.arange(A.size).reshape(n + 1, n + 1)
+    quad = [i[:-1, :-1].ravel(), i[1:, :-1].ravel(), i[1:, 1:].ravel(), i[:-1, 1:].ravel()]
+    one = np.vstack([np.column_stack(quad[:3]), np.column_stack([quad[0], quad[2], quad[3]])])
+    P, F = [], []
+    for k in range(3):
+        for s in (-1, 1):
+            X = np.zeros((A.size, 3))
+            X[:, k], X[:, (k + 1) % 3], X[:, (k + 2) % 3] = s, A, B
+            F.append((one if s > 0 else one[:, ::-1]) + len(P) * A.size)
+            P.append(X)
+    u, inv = np.unique(np.round(np.vstack(P), 9), axis=0, return_inverse=True)
+    return Mesh(u * size, inv.ravel()[np.vstack(F)])
+
+
+@pytest.mark.parametrize("x", [1.7, 2.2, 3.1])
+def test_forced_cut_where_the_cylinder_leaves_the_body(x):
+    """A thin or missing rim: the cylinder comes out at the side. It is cut all the same."""
+    from proview.model_builder import signed_volume
+
+    box = _box([3, 3, 2])
+    out, info = make_perfect(box, Hole(np.array([x, 0.1, 0]), np.array([0, 0, 1.0]), 1.5), through=True)
+    assert _open_or_bad(out) == 0 and not len(intersecting_faces(out))
+    d = np.linalg.norm(out.vertices[:, :2] - [x, 0.1], axis=1)
+    assert d.min() > 1.5 - 1e-6
+    g = np.linspace(-3, 3, 1201)
+    X, Y = np.meshgrid(g, g)
+    cut = ((X - x) ** 2 + (Y - 0.1) ** 2 < 1.5 ** 2).mean() * 36 * 4
+    assert abs(signed_volume(box.vertices, box.faces) - signed_volume(out.vertices, out.faces) - cut) < 0.3
+
+
+def test_forced_cut_in_a_torn_surface():
+    mesh, M = _holed_plate(jag=0.2)
+    q = (mesh.face_centroids() - O) @ M
+    r = np.linalg.norm(q[:, :2], axis=1)
+    torn = mesh.remove_faces((r < 2.6) & (np.random.default_rng(1).random(len(r)) < 0.25))
+    notch = mesh.remove_faces((q[:, 2] > 1.5) & (r > 1.2) & (r < 4) & (np.abs(np.arctan2(q[:, 1], q[:, 0])) < 0.25))
+    for m, R in ((torn, 2.0), (notch, 1.7)):
+        out, info = make_perfect(m, Hole(O, M[:, 2], R), through=True)
+        assert _open_or_bad(m) > 0 and _open_or_bad(out) == 0 and info["gaps"] > 0
+
+
+def test_floor_is_opened_only_when_asked():
+    from proview.perfect_hole import has_floor
+
+    blind, M = _holed_plate(jag=0.1, floor=True)
+    hole = Hole(O + M[:, 2], M[:, 2], 1.6)
+    assert has_floor(blind, hole) and not has_floor(_holed_plate()[0], hole)
+    for through in (False, True):
+        out, info = make_perfect(blind, hole, through)
+        assert info["through"] == through and _open_or_bad(out) == 0
+    with pytest.raises(HoleError):
+        make_perfect(blind, Hole(hole.centre, hole.axis, 1.3), False)
