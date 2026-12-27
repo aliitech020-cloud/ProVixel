@@ -7,12 +7,15 @@ from dataclasses import dataclass, field
 import numpy as np
 from scipy.spatial import cKDTree
 
+from .heal import folded_faces, heal_all, intersecting_faces
 from .mesh import Mesh
 
 PLURAL = {"layers": "unjoined layers", "edge": "open edges", "hole": "holes", "nonmanifold": "non-manifold spots", "loose": "loose pieces",
-          "degenerate": "degenerate spots", "flipped": "flipped spots"}
+          "degenerate": "degenerate spots", "flipped": "flipped spots",
+          "folded": "folded spots", "intersect": "crossing spots"}
 SINGULAR = {"layers": "unjoined layers", "edge": "open edge", "hole": "hole", "nonmanifold": "non-manifold spot", "loose": "loose piece",
-            "degenerate": "degenerate spot", "flipped": "flipped spot"}
+            "degenerate": "degenerate spot", "flipped": "flipped spot",
+            "folded": "folded spot", "intersect": "crossing spot"}
 
 KINDS = {
     "layers": ("Layers not joined", (0.35, 1.0, 0.35)),
@@ -22,6 +25,8 @@ KINDS = {
     "loose": ("Loose piece", (1.0, 0.85, 0.1)),
     "degenerate": ("Degenerate triangles", (1.0, 0.55, 0.1)),
     "flipped": ("Flipped triangles", (0.2, 0.9, 0.95)),
+    "folded": ("Folded triangles", (1.0, 0.4, 0.65)),
+    "intersect": ("Crossing triangles", (0.7, 0.45, 1.0)),
 }
 
 
@@ -41,7 +46,7 @@ class Issue:
             return f"{name}: {self.size:.1f} mm"
         if self.kind == "loose":
             return f"{name}: {int(self.size)} triangles"
-        if self.kind in ("degenerate", "flipped"):
+        if self.kind in ("degenerate", "flipped", "folded", "intersect"):
             return f"{name}: {int(self.size)}"
         return name
 
@@ -59,7 +64,7 @@ class Report:
     @property
     def summary(self) -> str:
         parts = []
-        for k in ("layers", "hole", "edge", "nonmanifold", "loose", "degenerate", "flipped"):
+        for k in ("layers", "hole", "edge", "nonmanifold", "folded", "intersect", "loose", "degenerate", "flipped"):
             n = self.count(k)
             if n:
                 parts.append(f"{n} {PLURAL[k] if n > 1 else SINGULAR[k]}")
@@ -154,8 +159,10 @@ def analyze(mesh: Mesh, keep_outer_edge: bool = True) -> Report:
     diag = float(np.linalg.norm(v.max(0) - v.min(0))) or 1.0
     # edges
     e = np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]])
+    e = e.astype(np.int64)
     es = np.sort(e, 1)
-    _, inv, cnt = np.unique(es, axis=0, return_inverse=True, return_counts=True)
+    big = np.int64(len(v) + 1)
+    _, inv, cnt = np.unique(es[:, 0] * big + es[:, 1], return_inverse=True, return_counts=True)
     inv = inv.ravel()
     # holes / open edges
     loops = boundary_loops(orient_consistently(mesh).faces)  # flipped triangles are no holes
@@ -191,7 +198,7 @@ def analyze(mesh: Mesh, keep_outer_edge: bool = True) -> Report:
             k = int(np.argmin(np.linalg.norm(v - p, axis=1)))
             rep.issues.append(Issue("nonmanifold", v[k], vn[k], len(grp)))
     # flipped: an edge walked the same way by two triangles
-    _, dcnt = np.unique(e, axis=0, return_counts=True)
+    _, dcnt = np.unique(e[:, 0] * big + e[:, 1], return_counts=True)
     if (dcnt > 1).any():
         de, dinv, dc = np.unique(e, axis=0, return_inverse=True, return_counts=True)
         dinv = dinv.ravel()
@@ -209,14 +216,22 @@ def analyze(mesh: Mesh, keep_outer_edge: bool = True) -> Report:
     for grp in _clusters(cen[degen], 1.5):
         ids = degen[grp]
         rep.issues.append(Issue("degenerate", cen[ids].mean(0), np.array([0, 0, 1.0]), len(ids), faces=ids))
+    # folded over / passing through each other
+    folds = folded_faces(mesh)
+    cross = np.setdiff1d(intersecting_faces(mesh), folds)
+    for kind, bad in (("folded", folds), ("intersect", cross)):
+        for grp in _clusters(cen[bad], 1.0):
+            ids = bad[grp]
+            k = int(np.argmin(np.linalg.norm(cen[ids] - cen[ids].mean(0), axis=1)))
+            n = vn[f[ids]].sum((0, 1))
+            rep.issues.append(Issue(kind, cen[ids[k]], n / (np.linalg.norm(n) or 1.0), len(ids), faces=ids))
     # parts
     count, lab = mesh.connected_components()
     rep.n_parts = 1
     if count > 1:
         sizes = np.bincount(lab, minlength=count)
         rep.n_parts = int((sizes > 0).sum())  # points without triangles are no parts
-        big = sizes.max()
-        for k in np.flatnonzero((sizes > 0) & (sizes < max(0.02 * big, 1))):
+        for k in np.flatnonzero((sizes > 0) & (sizes < max(0.02 * sizes.max(), 1))):
             ids = np.flatnonzero(lab == k)
             p = cen[ids].mean(0)
             n = fn[ids].mean(0)
@@ -270,7 +285,8 @@ def repair_all(mesh: Mesh, keep_outer_edge: bool = True, max_hole: float = 1e9, 
         fill = [lp for i, lp in enumerate(loops) if i not in edges]
         if fill:
             mesh, _, _ = fill_holes(mesh, max_size=max_hole, only=fill)
-    return mesh
+    progress("Looking for folded and crossing triangles")
+    return heal_all(mesh, progress=progress)
 
 
 def orient_consistently(mesh: Mesh) -> Mesh:
@@ -291,6 +307,8 @@ def orient_consistently(mesh: Mesh) -> Mesh:
     # neighbour pairs: (face, face, same direction?) - only manifold pairs
     fa, fb = fid[a], fid[b]
     agree = ~np.all(e[a] == e[b], axis=1)  # opposite direction = consistent
+    if agree.all():
+        return mesh
     nbrs = [[] for _ in range(m)]
     for x, y, ok in zip(fa.tolist(), fb.tolist(), agree.tolist()):
         nbrs[x].append((y, ok))

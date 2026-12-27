@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 from .inspect_mesh import KINDS, analyze, repair_all
+from .triangle_tool import TriangleBox, fix_issue
 
 
 class Pins:
@@ -92,7 +93,7 @@ class Pins:
 
 
 class InspectPanel(QWidget):
-    def __init__(self, viewer, get_models, push_undo, on_change, status, parent=None):
+    def __init__(self, viewer, get_models, push_undo, on_change, status, push_selection_undo=lambda m: None, parent=None):
         super().__init__(parent)
         self.viewer = viewer
         self.get_models = get_models
@@ -129,26 +130,43 @@ class InspectPanel(QWidget):
         bl.addWidget(self.list)
         b = QPushButton("Repair all")
         b.setToolTip("Removes degenerate and repeated triangles and loose pieces, turns flipped triangles, fixes "
-                     "non-manifold spots and fills the holes (Ctrl+Z undoes it)")
+                     "non-manifold spots, fills the holes and rebuilds folded and crossing triangles (Ctrl+Z undoes it)")
         b.clicked.connect(lambda _=False: self.repair())
         bl.addWidget(b)
-        hint = QLabel("Click an item to look at it.")
+        self.fix_btn = QPushButton("Fix this one")
+        self.fix_btn.setToolTip("Repairs only the problem chosen in the list")
+        self.fix_btn.clicked.connect(lambda _=False: self.fix_one())
+        self.fix_btn.setEnabled(False)
+        bl.insertWidget(bl.count() - 1, self.fix_btn)
+        hint = QLabel("Click an item to look at it; its triangles are selected for editing.")
         hint.setStyleSheet("color:#8c929c; font-size:11px;")
         bl.addWidget(hint)
+        hint.setWordWrap(True)
         lay.addWidget(box)
+        self.tri = TriangleBox(viewer, get_models, push_undo, push_selection_undo, on_change, status,
+                               self.keep_edge.isChecked)
+        lay.addWidget(self.tri)
         lay.addStretch(1)
 
     def set_active(self, on):
         self.active = on
         if on:
             self.run()
+            self.tri.set_enabled(True)
         else:
+            self.tri.set_enabled(False)
             self.pins.clear()
+
+    def refresh(self):
+        """The model or its selection changed elsewhere (undo, another model chosen)."""
+        if self.active:
+            self.tri.model_changed()
 
     def run(self):
         models = self.get_models()
         self.list.clear()
-        self.entries = []
+        self.fix_btn.setEnabled(False)
+        self.entries, self._mesh_of = [], []  # _mesh_of: the mesh each problem was found in
         if not models:
             self.summary.setText("Select a model first.")
             self.pins.clear()
@@ -169,6 +187,7 @@ class InspectPanel(QWidget):
                     loop = wv[iss.loop] if iss.loop is not None else None
                     items.append((iss.kind, pos, nrm, loop))
                     self.entries.append((m, iss, pos))
+                    self._mesh_of.append(m.mesh)
                     it = QListWidgetItem(f"●  {iss.label}" + (f"   ({m.name})" if len(models) > 1 else ""))
                     it.setForeground(QColor.fromRgbF(*KINDS[iss.kind][1]))
                     self.list.addItem(it)
@@ -179,9 +198,11 @@ class InspectPanel(QWidget):
         self.status(" | ".join(t.replace("<b>", "").replace("</b>", "") for t in texts))
 
     def focus(self, row):
-        if not (0 <= row < len(self.entries)):
+        ok = 0 <= row < len(self.entries)
+        self.fix_btn.setEnabled(ok)
+        if not ok:
             return
-        _m, iss, pos = self.entries[row]
+        m, iss, pos = self.entries[row]
         cam = self.viewer.ren.GetActiveCamera()
         d = np.array(cam.GetPosition()) - np.array(cam.GetFocalPoint())
         dist = np.linalg.norm(d) or 1.0
@@ -189,8 +210,43 @@ class InspectPanel(QWidget):
         cam.SetFocalPoint(*pos)
         cam.SetPosition(*(pos + d / dist * new_dist))
         if cam.GetParallelProjection():
-            cam.SetParallelScale(min(cam.GetParallelScale(), 11.0))
+            cam.SetParallelScale(min(cam.GetParallelScale(), 3.0 if iss.kind in ("folded", "intersect", "degenerate")
+                                     else 11.0))
+        if iss.faces is not None and m.mesh is self._mesh_of[row]:
+            self.tri.set_model(m)
+            sel = np.zeros(m.mesh.n_faces, bool)
+            sel[iss.faces] = True
+            m.set_selection(sel)
+            self.tri.refresh()
+            self.on_change()
+        else:
+            m.clear_selection()
+            self.tri.refresh()
         self.viewer.render()
+
+    def fix_one(self):
+        row = self.list.currentRow()
+        if not (0 <= row < len(self.entries)):
+            return
+        m, iss, _pos = self.entries[row]
+        if m.mesh is not self._mesh_of[row]:
+            self.status("The model was changed; analyzed again - choose the problem once more")
+            self.run()
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            new, text = fix_issue(m.mesh, iss, self.keep_edge.isChecked())
+        except Exception as exc:  # noqa: BLE001
+            new, text = None, f"Not possible here: {exc}"
+        finally:
+            QApplication.restoreOverrideCursor()
+        if new is not None:
+            self.push_undo(m)
+            m.set_mesh(new)
+            self.on_change()
+            self.run()
+            self.list.setCurrentRow(min(row, self.list.count() - 1))
+        self.status(text)
 
     def repair(self):
         models = self.get_models()

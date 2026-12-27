@@ -829,3 +829,103 @@ def test_angle_tool_wing_scan_body(tilt, az, click):
     assert np.degrees(np.arccos(min(1.0, found.axis @ R[:, 2]))) < 1.0
     off = found.centre - (found.centre @ R[:, 2]) * R[:, 2]
     assert np.linalg.norm(off) < 0.15
+
+
+def _wavy_sheet(n=70, s=0.2):
+    x = np.arange(n) * s
+    X, Y = np.meshgrid(x, x, indexing="ij")
+    V = np.column_stack([X.ravel(), Y.ravel(), (1.5 * np.sin(X / 6) * np.cos(Y / 7)).ravel()])
+    i = np.arange(n * n).reshape(n, n)
+    a, b, c, d = i[:-1, :-1].ravel(), i[1:, :-1].ravel(), i[1:, 1:].ravel(), i[:-1, 1:].ravel()
+    return Mesh(V, np.vstack([np.column_stack([a, b, c]), np.column_stack([a, c, d])])), i
+
+
+def test_folded_triangles_found_and_repaired():
+    from proview.inspect_mesh import analyze, repair_all
+
+    m, i = _wavy_sheet()
+    assert {x.kind for x in analyze(m).issues} == {"edge"}
+    m.vertices[i[30, 20:24]] += [0.27, 0, 0.01]  # a row of points pushed over its neighbours
+    rep = analyze(m)
+    assert rep.count("folded") == 1 and "folded spot" in rep.summary
+    out = repair_all(m)
+    assert {x.kind for x in analyze(out).issues} == {"edge"}
+    v = out.vertices
+    assert np.abs(v[:, 2] - 1.5 * np.sin(v[:, 0] / 6) * np.cos(v[:, 1] / 7)).max() < 0.05
+
+
+def test_crossing_surfaces_found():
+    from proview.heal import intersecting_faces
+    from proview.mesh import merge_meshes
+
+    m, _ = _wavy_sheet(30)
+    other = Mesh(np.array([[2.0, 2.03, -3], [4.0, 2.07, -3], [3.0, 2.05, 4]]), np.array([[0, 1, 2]]))
+    both = merge_meshes([m, other])
+    bad = intersecting_faces(both)
+    assert both.n_faces - 1 in bad and 3 < len(bad) < 40
+    assert len(intersecting_faces(both, part=both.connected_components()[1])) == 0
+    assert len(intersecting_faces(m)) == 0
+
+
+def test_thin_margin_is_not_a_fold():
+    """The two sides of a sharp edge face away from each other, but they are no defect."""
+    from proview.heal import folded_faces, intersecting_faces
+
+    m, i = _wavy_sheet(30)
+    low = Mesh(m.vertices - np.array([0, 0, 1.0]) * np.clip(m.vertices[:, [0]] * 0.05, 0, 1), m.faces[:, ::-1])
+    k = m.n_vertices
+    f = np.vstack([m.faces, low.faces + k])
+    seam = {int(k + a): int(a) for a in i[0]}
+    f = np.vectorize(lambda x: seam.get(int(x), int(x)))(f)
+    wedge = Mesh(np.vstack([m.vertices, low.vertices]), f)
+    assert len(folded_faces(wedge)) == 0 and len(intersecting_faces(wedge)) == 0
+
+
+def test_rebuild_keeps_an_existing_opening():
+    from proview.heal import grow, rebuild
+    from proview.model_builder import boundary_loops
+    from proview.triangle_tool import holes_at
+
+    m, i = _wavy_sheet(30)
+    sel = np.zeros(m.n_faces, bool)
+    sel[0] = True  # at the sheet's edge
+    out, n = rebuild(m, grow(m, sel, 1))
+    assert n == 0 and len(boundary_loops(out.faces)) == 1
+    sel[:] = False
+    sel[(m.faces == i[15, 15]).any(1)] = True
+    out, n = rebuild(m, sel)
+    assert n == 1 and len(boundary_loops(out.faces)) == 1
+    pts = m.vertices[np.unique(m.faces[sel])]
+    cut = m.remove_faces(sel)
+    loops, outer = holes_at(cut, pts)
+    assert len(loops) == 1 and outer == 0
+    assert holes_at(cut, m.vertices[i[0, :3]]) == ([], 1)
+
+
+def test_fused_seam_has_no_folds():
+    from scipy.spatial import Delaunay
+
+    from proview.fuse import fuse_meshes
+    from proview.heal import folded_faces, intersecting_faces
+
+    g = np.arange(-6, 6.01, 0.3)
+    X, Y = np.meshgrid(g, g)
+    P = np.column_stack([X.ravel(), Y.ravel()]) + np.random.default_rng(4).normal(0, 0.03, (X.size, 2))
+    t = Delaunay(P).simplices
+    gum = Mesh(np.column_stack([P, 0.3 * np.sin(P[:, 0] / 2)]), t)
+    if gum.face_normals()[:, 2].mean() < 0:
+        gum = Mesh(gum.vertices, t[:, ::-1])
+    a = np.linspace(0, 2 * np.pi, 90, endpoint=False)
+    z = np.linspace(-0.4, 5, 20)
+    V = np.vstack([np.column_stack([2.8 * np.cos(a), 2.8 * np.sin(a), np.full(90, h)]) for h in z]
+                  + [[[0, 0, z[0]]], [[0, 0, z[-1]]]])
+    F = []
+    for k in range(19):
+        for j in range(90):
+            p, q = k * 90 + j, k * 90 + (j + 1) % 90
+            F += [(p, q, p + 90), (q, q + 90, p + 90)]
+    for j in range(90):
+        F += [(1800, (j + 1) % 90, j), (1801, 19 * 90 + j, 19 * 90 + (j + 1) % 90)]
+    out, joined = fuse_meshes([gum, Mesh(V, np.array(F))], gap=1.0)
+    assert joined == 1
+    assert len(folded_faces(out)) == 0 and len(intersecting_faces(out)) == 0

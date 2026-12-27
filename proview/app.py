@@ -115,7 +115,7 @@ class MainWindow(QMainWindow):
 
         self.inspect_panel = InspectPanel(self.viewer, lambda: self._selected_models(), self.push_undo,
                                           lambda: self._tools_changed(),
-                                          lambda text: self.statusBar().showMessage(text))
+                                          lambda text: self.statusBar().showMessage(text), self.push_selection_undo)
         self.stack.addWidget(_scrolled(self.inspect_panel))
         from .angle_tool import AnglePanel
 
@@ -558,6 +558,7 @@ class MainWindow(QMainWindow):
             if other is not m and other.selection.any():
                 other.clear_selection()
         self.cut.cancel()
+        self.inspect_panel.refresh()
         self._update_info()
         self.viewer.render()
 
@@ -880,6 +881,8 @@ class MainWindow(QMainWindow):
     def _tools_changed(self):
         self.cut_panel.refresh()
         self.align_panel.refresh()
+        if hasattr(self, "inspect_panel"):
+            self.inspect_panel.refresh()
         if self.section.active:  # geometry or pose changed: rebuild the section
             self.section.update()
         if self.orient.active:
@@ -904,6 +907,8 @@ class MainWindow(QMainWindow):
     def _key_delete(self):
         if self.cut.active:
             self.cut.delete_selection()
+        elif self.a_inspect.isChecked():
+            self.inspect_panel.tri.delete()
 
     def _key_escape(self):
         if self.cut.active:

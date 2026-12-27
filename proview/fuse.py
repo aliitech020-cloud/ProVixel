@@ -15,6 +15,7 @@ from __future__ import annotations
 import numpy as np
 from scipy.spatial import cKDTree
 
+from .heal import heal_all
 from .mesh import Mesh, merge_meshes
 from .model_builder import boundary_loops
 from .repair import fill_hole, remove_dangling_faces
@@ -217,8 +218,15 @@ def fuse_pair(base: Mesh, insert: Mesh, gap: float = 1.0, progress=lambda text: 
     progress("Closing the seam")
     out = _close_seam_notches(out, trimmed.n_vertices, gap)
     seam_ids = np.unique(np.array(extra_faces, dtype=np.int64).ravel())
-    out = _repair_seam(out, out.vertices[seam_ids[seam_ids < out.n_vertices]], keep_pts=original_edges)
+    seam_pts = out.vertices[seam_ids[seam_ids < out.n_vertices]]
+    out = _repair_seam(out, seam_pts, keep_pts=original_edges)
+    progress("Checking the seam for folded triangles")
+    out = heal_all(out, near=out.vertices[_near(out.vertices, seam_pts, 1.0)], seconds=5.0)
     return out, joined
+
+
+def _near(points, targets, dist):
+    return np.flatnonzero(cKDTree(targets).query(points)[0] < dist)
 
 
 def _dist_to_polyline(pts: np.ndarray, line: np.ndarray) -> np.ndarray:

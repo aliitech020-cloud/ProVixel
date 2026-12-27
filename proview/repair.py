@@ -43,6 +43,9 @@ def _patch_delaunay(v, loop, constrained=True):
         order = order[::-1]
     h = float(np.mean(np.linalg.norm(p - np.roll(p, -1, 0), axis=1)))
     lo, hi = xy.min(0), xy.max(0)
+    if not _is_simple(xy):  # seen from above the outline crosses itself: a flat triangulation cannot work
+        return None
+    h = max(h, float(np.sqrt(np.prod(hi - lo) / 20000)))  # tiny edges around a large hole: not millions of points
     gx = np.arange(lo[0] + h / 2, hi[0], h)
     gy = np.arange(lo[1] + h / 2, hi[1], h * np.sqrt(3) / 2)
     pts = []
@@ -91,6 +94,23 @@ def _patch_delaunay(v, loop, constrained=True):
     return new3d, tris
 
 
+def _is_simple(xy) -> bool:
+    """No two sides of the closed polygon cross and no two corners coincide."""
+    n = len(xy)
+    if n > 3000:
+        return True  # not checked (memory)
+    a, b = xy, np.roll(xy, -1, 0)
+    d = b - a
+    if (np.abs(d).max(1) < 1e-9).any():
+        return False
+
+    def side(p):  # on which side of every line a-b (rows) the points p (columns) are
+        return d[:, None, 0] * (p[None, :, 1] - a[:, None, 1]) - d[:, None, 1] * (p[None, :, 0] - a[:, None, 0])
+
+    apart = side(a) * side(b) < 0
+    return not (apart & apart.T).any()
+
+
 def _is_disk_patch(faces, loop) -> bool:
     """The patch's open edges must be exactly the hole's edges, each interior edge used twice."""
     if len(faces) == 0:
@@ -103,6 +123,36 @@ def _is_disk_patch(faces, loop) -> bool:
     lp = np.asarray(loop)
     hole_edges = {tuple(sorted((int(a), int(b)))) for a, b in zip(lp, np.roll(lp, -1))}
     return open_edges == hole_edges
+
+
+def _patch_bent(mesh_v, mesh_f, loop):
+    """Patch for a hole that is not flat (see heal.patch_loop)."""
+    from .heal import patch_loop
+
+    loop = np.asarray(loop)
+    nxt = np.roll(loop, -1)
+    near = np.zeros(len(mesh_v), bool)
+    near[loop] = True
+    f = mesh_f[near[mesh_f].sum(1) >= 2]
+    owner = {}
+    for k, t in enumerate(f.tolist()):
+        for i in range(3):
+            owner[(t[i], t[(i + 1) % 3])] = k
+    q = mesh_v[f]
+    n = np.cross(q[:, 1] - q[:, 0], q[:, 2] - q[:, 0])
+    n /= np.linalg.norm(n, axis=1, keepdims=True) + 1e-15
+    side = np.zeros((len(loop), 3))
+    for i, (a, b) in enumerate(zip(loop.tolist(), nxt.tolist())):
+        if (b, a) in owner:  # the patch will run a -> b here
+            side[i] = n[owner[(b, a)]]
+        elif (a, b) in owner:
+            side[i] = -n[owner[(a, b)]]
+    try:
+        at = {int(x): i for i, x in enumerate(loop)}
+        taken = [(at[a], at[b]) for a, b in owner if a in at and b in at]
+        return patch_loop(mesh_v[loop], side, taken=taken)
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def fill_hole(mesh_v: np.ndarray, mesh_f: np.ndarray, loop, colors=None):
@@ -125,6 +175,13 @@ def fill_hole(mesh_v: np.ndarray, mesh_f: np.ndarray, loop, colors=None):
             if _is_disk_patch(faces, loop):
                 res = cand
                 break
+    if res is None and 3 <= m <= 220:  # narrow, bent or twisted: a flat triangulation does not work
+        cand = _patch_bent(mesh_v, mesh_f, loop)
+        if cand is not None:
+            new3d, tris = cand
+            faces = np.concatenate([loop, n0 + np.arange(len(new3d))])[tris]
+            if _is_disk_patch(faces, loop):
+                res = cand
     if res is None:
         new3d = mesh_v[loop].mean(0)[None]
         faces = np.stack([np.roll(loop, -1), loop, np.full(m, n0)], 1)

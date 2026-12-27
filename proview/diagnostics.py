@@ -164,6 +164,77 @@ def _selftest_implant(win, app, root):
     assert not ap.overlay.actors
 
 
+def _selftest_triangles(win, model):
+    """Pick a triangle with the mouse, delete it, fill the hole, move a point, undo; then a folded triangle."""
+    import numpy as np
+
+    from .mesh import Mesh
+    from .selection import project
+
+    tb = win.inspect_panel.tri
+    win.model_list.clearSelection()
+    win.model_list.item(win.viewer.models.index(model)).setSelected(True)
+    for m in win.viewer.models:
+        m.actor.SetVisibility(m is model)
+    ren = win.viewer.ren
+    cam = ren.GetActiveCamera()
+    wv, cen, nrm = model.world_geometry()
+    mid = wv.mean(0)
+    cam.SetFocalPoint(*mid)
+    cam.SetPosition(*(mid - np.array([0, 80.0, 0])))
+    cam.SetViewUp(0, 0, 1)
+    cam.SetParallelScale(12)
+    win.viewer.render()
+    face = int(np.argmin(np.linalg.norm(cen - (mid - [0, 8.0, 0]), axis=1)))
+    x, y = project(ren, cen[face][None])[0, :2]
+    n0, steps = model.mesh.n_faces, len(win.undo_stack)
+    model.clear_selection()
+    tb.pick_btn.setChecked(True)
+    assert tb.active and model.actor.GetProperty().GetEdgeVisibility()
+    tb.picker.on_press(x, y, False, False, 0)
+    tb.picker.on_release(x, y, False, False)
+    assert model.selection.sum() == 1 and model.selection[face], "triangles: wrong triangle picked"
+    tb.grow()
+    k = int(model.selection.sum())
+    assert k > 3
+    tb.delete()
+    assert model.mesh.n_faces == n0 - k and tb.fill_btn.isEnabled()
+    tb.fill()
+    win.inspect_panel.run()
+    assert not [1 for mm, _i, _p in win.inspect_panel.entries if mm is model], "triangles: hole not filled"
+    tb.move_btn.setChecked(True)
+    assert not tb.pick_btn.isChecked()
+    before = model.mesh.vertices.copy()
+    tb.picker.on_press(x, y, False, False, 0)
+    tb.picker.on_move(x + 15, y, False, False)
+    tb.picker.on_release(x + 15, y, False, False)
+    assert (model.mesh.vertices != before).any(1).sum() == 1, "triangles: point not moved"
+    while len(win.undo_stack) > steps:
+        win.undo()
+    assert model.mesh.n_faces == n0, "triangles: undo"
+    tb.move_btn.setChecked(False)
+    assert tb._outline is None or model.selection.any()
+    assert not tb.active and not model.actor.GetProperty().GetEdgeVisibility()
+    # a point pulled across its neighbours: folded triangles, found although the model is closed
+    v = model.mesh.vertices.copy()
+    a = int(model.mesh.faces[face][0])
+    ring = np.unique(model.mesh.faces[(model.mesh.faces == a).any(1)])
+    far = ring[np.argmax(np.linalg.norm(v[ring] - v[a], axis=1))]
+    v[a] += 1.6 * (v[far] - v[a])
+    model.set_mesh(Mesh(v, model.mesh.faces))
+    ip = win.inspect_panel
+    ip.run()
+    row = next((r for r, (mm, i, _p) in enumerate(ip.entries) if mm is model and i.kind in ("folded", "intersect")), -1)
+    assert row >= 0, "inspect: folded triangles not found"
+    ip.list.setCurrentRow(row)
+    assert model.selection.any(), "inspect: the problem's triangles are not selected"
+    ip.fix_one()
+    left = [i.label for mm, i, _p in ip.entries if mm is model]
+    assert not left, f"inspect: still {left} after 'Fix this one'"
+    for m in win.viewer.models:
+        m.actor.SetVisibility(True)
+
+
 def _selftest_inspect(win):
     import numpy as np
 
@@ -192,8 +263,9 @@ def _selftest_inspect(win):
     ip.repair()
     left = [iss.label for mm, iss, _p in ip.entries if mm is model]
     assert not left, f"inspect: still {left} after repair"
+    _selftest_triangles(win, model)
     win.a_inspect.setChecked(False)
-    assert not ip.pins.actors
+    assert not ip.pins.actors and ip.tri._outline is None
 
 
 def run_selftest(win, app, out_png: str) -> None:
