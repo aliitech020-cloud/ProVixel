@@ -189,6 +189,7 @@ class TriangleBox(QGroupBox):
         self.keep_edge = keep_edge
         self.picker = TrianglePicker(viewer, get_models, self.set_model, push_undo, push_selection_undo, self._changed)
         self._rim = None  # (mesh, edge points of the last deletion)
+        self.on_start = lambda: None
         self._edges_of = None
         self.enabled = False  # the Inspect panel is open
         self._outline = None
@@ -262,6 +263,7 @@ class TriangleBox(QGroupBox):
             if self.viewer.style.tool is self.picker:
                 self.viewer.style.tool = None
         else:
+            self.on_start()
             self.picker.mode = mode
             self.viewer.style.tool = self.picker
         self._show_edges(mode is not None)

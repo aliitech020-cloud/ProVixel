@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .hole_tool import HoleBox
 from .inspect_mesh import KINDS, analyze, repair_all
 from .triangle_tool import TriangleBox, fix_issue
 
@@ -146,6 +147,9 @@ class InspectPanel(QWidget):
         self.tri = TriangleBox(viewer, get_models, push_undo, push_selection_undo, on_change, status,
                                self.keep_edge.isChecked)
         lay.addWidget(self.tri)
+        self.holes = HoleBox(viewer, get_models, push_undo, on_change, status, on_start=self.tri.stop)
+        self.tri.on_start = self.holes.stop
+        lay.addWidget(self.holes)
         lay.addStretch(1)
 
     def set_active(self, on):
@@ -155,12 +159,14 @@ class InspectPanel(QWidget):
             self.tri.set_enabled(True)
         else:
             self.tri.set_enabled(False)
+            self.holes.stop()
             self.pins.clear()
 
     def refresh(self):
         """The model or its selection changed elsewhere (undo, another model chosen)."""
         if self.active:
             self.tri.model_changed()
+            self.holes.refresh()
 
     def run(self):
         models = self.get_models()

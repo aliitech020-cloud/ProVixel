@@ -164,6 +164,63 @@ def _selftest_implant(win, app, root):
     assert not ap.overlay.actors
 
 
+def _selftest_hole(win):
+    """Click the ragged wall of a hole, apply the perfect cylinder, undo."""
+    import numpy as np
+
+    from .mesh import Mesh
+    from .model import Model
+    from .selection import project
+
+    n, R = 72, 1.4
+    rng = np.random.default_rng(2)
+    a = np.arange(n) * 2 * np.pi / n
+    prof = [(7, -2), (3, -2), (R, -2)] + [(R, z) for z in np.linspace(-1.6, 1.6, 9)] + [(R, 2), (3, 2), (7, 2)]
+    V = []
+    for k, (r, z) in enumerate(prof):
+        r = r + (rng.uniform(-0.1, 0.1, n) if 2 < k < 12 else 0)
+        V.append(np.column_stack([r * np.cos(a), r * np.sin(a), np.full(n, float(z))]))
+    m, i = len(prof), np.arange(n)
+    F = []
+    for k in range(m):
+        p, q, j = k * n, (k + 1) % m * n, (i + 1) % n
+        F += [np.column_stack([p + i, q + i, p + j]), np.column_stack([p + j, q + i, q + j])]
+    mesh = Mesh(np.vstack(V), np.vstack(F))
+    if mesh.face_normals()[mesh.face_centroids()[:, 2] > 1.99][:, 2].mean() < 0:
+        mesh = Mesh(mesh.vertices, mesh.faces[:, ::-1])
+    win._add_model(Model("hole test", mesh))
+    model = win.viewer.models[-1]
+    win.model_list.clearSelection()
+    win.model_list.item(len(win.viewer.models) - 1).setSelected(True)
+    for mm in win.viewer.models:
+        mm.actor.SetVisibility(mm is model)
+    hb = win.inspect_panel.holes
+    hb.pick_btn.setChecked(True)
+    ren = win.viewer.ren
+    mid = model.world_geometry()[0].mean(0)
+    cam = ren.GetActiveCamera()
+    cam.SetFocalPoint(*mid)
+    cam.SetPosition(*(mid + model.matrix[:3, :3] @ np.array([30.0, 0, 60.0])))
+    cam.SetParallelScale(6)
+    win.viewer.render()
+    wall = (model.matrix @ np.array([-R, 0, 1.2, 1.0]))[:3]
+    x, y = project(ren, wall[None])[0, :2]
+    hb.picker.on_press(x, y, False, False, 0)
+    hb.picker.on_release(x, y, False, False)
+    assert hb.hole is not None, "hole: not found"
+    assert abs(hb.hole.axis[2]) > 0.999 and 1.4 < hb.hole.radius < 1.65, f"hole: {hb.hole}"
+    r, o, axis = hb.hole.radius, hb.hole.centre.copy(), hb.hole.axis.copy()
+    hb.apply()
+    q = model.mesh.vertices - o
+    d = np.linalg.norm(q - np.outer(q @ axis, axis), axis=1)
+    assert model.mesh is not mesh and abs(d.min() - r) < 0.01 and (np.abs(d - r) < 0.01).sum() > 140, f"hole: wall not round: {hb.info.text()}"
+    win.undo()
+    assert model.mesh is mesh
+    hb.stop()
+    for mm in win.viewer.models:
+        mm.actor.SetVisibility(True)
+
+
 def _selftest_triangles(win, model):
     """Pick a triangle with the mouse, delete it, fill the hole, move a point, undo; then a folded triangle."""
     import numpy as np
@@ -264,6 +321,7 @@ def _selftest_inspect(win):
     left = [iss.label for mm, iss, _p in ip.entries if mm is model]
     assert not left, f"inspect: still {left} after repair"
     _selftest_triangles(win, model)
+    _selftest_hole(win)
     win.a_inspect.setChecked(False)
     assert not ip.pins.actors and ip.tri._outline is None
 
