@@ -24,6 +24,20 @@ from .perfect_hole import Hole, HoleError, find_hole, has_floor, make_perfect, s
 from .selection import display_ray, pick_mesh
 
 
+def click_model(viewer, models, x, y):
+    """(model, point in its own coordinates) under the mouse, or None."""
+    best = None
+    for m in models:
+        if m.visible:
+            hit = pick_mesh(viewer.ren, x, y, m.world_geometry()[0], m.mesh.faces)
+            if hit is not None and (best is None or hit[0] < best[1][0]):
+                best = (m, hit)
+    if best is None:
+        return None
+    m, hit = best
+    return m, (np.linalg.inv(m.matrix) @ np.append(hit[1], 1.0))[:3]
+
+
 class _Picker:
     """Click: choose the hole. Shift + drag: move the cylinder sideways. Else the camera turns."""
 
@@ -175,16 +189,9 @@ class HoleBox(QGroupBox):
 
     # ------------------------------------------------------------ mouse
     def pick(self, x, y):
-        best = None
-        for m in self.get_models():
-            if m.visible:
-                hit = pick_mesh(self.viewer.ren, x, y, m.world_geometry()[0], m.mesh.faces)
-                if hit is not None and (best is None or hit[0] < best[1][0]):
-                    best = (m, hit)
-        if best is None:
-            return
-        m, hit = best
-        self.choose(m, (np.linalg.inv(m.matrix) @ np.append(hit[1], 1.0))[:3])
+        got = click_model(self.viewer, self.get_models(), x, y)
+        if got is not None:
+            self.choose(*got)
 
     def on_plane(self, x, y):
         """The mouse on the plane across the axis (model space), None when seen edge-on."""

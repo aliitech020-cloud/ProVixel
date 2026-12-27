@@ -557,10 +557,10 @@ def _between(v, col, radius, low, high):
 class _Work:
     """The part of the model around the hole, in the hole's own directions."""
 
-    def __init__(self, mesh, hole, max_radius):
+    def __init__(self, mesh, hole, max_radius, F=None):
         self.mesh = mesh
         self.sign = _outward(mesh)
-        self.F = frame(hole.axis)
+        self.F = frame(hole.axis) if F is None else F
         self.centre = hole.centre
         v = (mesh.vertices - hole.centre) @ self.F.T
         lo, _ = _axis_range(v[mesh.faces][:, :, :2])
