@@ -13,6 +13,7 @@ from .mesh import Mesh
 from .model_builder import open_edges, trace_loops
 
 SIDES = 72
+REACH = 8.0  # mm along the axis that belong to one hole
 SHARP = 0.03  # mm: width of the narrow bands next to the edges, so that they look square, not rounded
 
 
@@ -209,14 +210,13 @@ def _axis_range(q):
 
 def _refine(v, col, f, radius, h):
     """Split triangles near the cylinder until their edges are shorter than ``h``."""
-    for _ in range(14):
+    for _ in range(60):  # large flat triangles need many steps; one left whole would lie across the hole
         lo, hi = _axis_range(v[f][:, :, :2])
         e = np.sort(np.stack([f, np.roll(f, -1, 1)], 2), 2)  # (m, 3, 2)
-        ln = np.linalg.norm(v[e[:, :, 0]] - v[e[:, :, 1]], axis=2)
         touch = (lo < radius + h) & (hi > radius - h)
         # along the axis longer edges do no harm
         across = np.linalg.norm(v[e[:, :, 0], :2] - v[e[:, :, 1], :2], axis=2)
-        mark = touch[:, None] & (across > h) & (ln >= ln.max(1, keepdims=True) - 1e-12)
+        mark = touch[:, None] & (across > h) & (across >= across.max(1, keepdims=True) - 1e-12)
         if not mark.any():
             break
         key = e[:, :, 0].astype(np.int64) * len(v) + e[:, :, 1]
@@ -405,8 +405,36 @@ class _Track:
     def ring(cls, v, ids, radius, turn):
         return cls(v, ids if turn > 0 else ids[::-1], np.ones(len(v), bool), radius)
 
+    def _forward_only(self):
+        """Points where a torn edge runs backwards belong to the gaps, not to the new round edge."""
+        s = self.x * self.turn
+        k = int(np.argmin(s))  # start at the rearmost point
+        total = 2 * np.pi * self.radius
+        s = np.append(s[k:], s[:k] + total)
+        order = np.append(np.arange(k, len(s)), np.arange(k))
+        keep, last = [], -np.inf
+        for i, x in enumerate(s):
+            if x > last + 1e-7 and x < s[0] + total - 1e-7:
+                keep.append(i)
+                last = x
+        if len(keep) == len(s) and k == 0:
+            return
+        ids, runs = self.ids[order], [self.runs[i] for i in order]
+        new_runs = []
+        for a, b in zip(keep, keep[1:] + [len(s)]):
+            parts = []
+            for i in range(a, b):
+                parts += ([ids[i]] if i > a else []) + list(runs[i])
+            new_runs.append(np.array(parts, dtype=np.int64))
+        self.ids, self.runs = ids[keep], new_runs
+        x = s[keep]
+        self.x = x * self.turn
+        self.step = np.diff(np.append(x, x[0] + total)) * self.turn / self.radius
+
     def close_gaps(self, v, col, h):
         """Replace the torn stretches by lines on the cylinder; returns the holes this leaves beside them."""
+        if abs(self.turn) == 1:
+            self._forward_only()
         ids, xs, holes = [], [], []
         n = len(self.ids)
         for j in range(n):
@@ -437,6 +465,30 @@ class _Track:
         return v, col, holes
 
 
+def _bendable(border, new, tris, width):
+    """Split the triangles of a flat patch that are wider than ``width``. Rolled up, a wide triangle would
+    not follow the cylinder but lie across the hole."""
+    p = np.vstack([border, new])
+    n = len(border)
+    for _ in range(60):
+        e = np.sort(np.stack([tris, np.roll(tris, -1, 1)], 2), 2)
+        wide = np.abs(p[e[:, :, 0], 0] - p[e[:, :, 1], 0])
+        rim = (e[:, :, 1] < n) & ((e[:, :, 1] - e[:, :, 0] == 1) | (e[:, :, 1] - e[:, :, 0] == n - 1))
+        wide[rim] = 0.0  # the border itself stays as it is
+        mark = (wide > width) & (wide >= wide.max(1, keepdims=True) - 1e-12)
+        if not mark.any():
+            break
+        key = e[:, :, 0] * len(p) + e[:, :, 1]
+        cut = np.unique(key[mark])
+        at = np.minimum(np.searchsorted(cut, key), len(cut) - 1)
+        m = np.where(cut[at] == key, len(p) + at, -1)
+        p = np.vstack([p, (p[cut // len(p)] + p[cut % len(p)]) / 2])
+        keep = (m < 0).all(1)
+        more = [t for a, k in zip(tris[~keep].tolist(), m[~keep].tolist()) for t in _split(a, k)]
+        tris = np.vstack([tris[keep], np.array(more, dtype=np.int64)])
+    return p[n:], tris
+
+
 def _patch(v, col, radius, ids, flat):
     """Fill a closed line on the unrolled cylinder with wall. ``ids`` may name a vertex twice (at a seam)."""
     from .heal import patch_loop
@@ -462,6 +514,7 @@ def _patch(v, col, radius, ids, flat):
         got = c, np.column_stack([np.arange(n), np.roll(np.arange(n), -1), np.full(n, n)])
     new, tris = got
     tris = np.asarray(tris, dtype=np.int64).reshape(-1, 3)
+    new, tris = _bendable(p[:, :2], np.asarray(new)[:, :2], tris, 3 * 2 * np.pi * radius / SIDES)
     # the patch must run against the direction of the edge it is joined to
     if any(((tris[:, i] == 0) & (tris[:, (i + 1) % 3] == 1)).any() for i in range(3)):
         tris = tris[:, ::-1]
@@ -535,6 +588,27 @@ class _Work:
         e = e[~np.isin(e[:, 0] * big + e[:, 1], self.cut_line[:, 0] * big + self.cut_line[:, 1])]
         return trace_loops(np.vstack([e, self.beyond]))
 
+    @staticmethod
+    def _remains(v, f, inside, drop, lo, hi):
+        """Something inside the cylinder between these heights would stay."""
+        z = v[f[inside & ~drop]][:, :, 2]
+        return bool(((z.min(1) < hi) & (z.max(1) > lo)).any()) if len(z) else False
+
+    def _other_rim(self, v, f, on, radius, turn, level):
+        """An open edge around the hole on its other side that ends a little before the cylinder."""
+        best = None
+        for lp in self._open(f):
+            lp = np.array(lp)
+            r = np.linalg.norm(v[lp, :2], axis=1)
+            z = v[lp, 2]
+            if on[lp].any() or r.min() < radius or r.max() > radius + 1.5 or np.abs(z).max() > REACH:
+                continue
+            if round(_turns(v[lp])[0]) != -turn or turn * (z - level).min() < 0.2:
+                continue  # not around the hole, or not on the far side of the material
+            if best is None or abs(z.mean() - level) < abs(v[best, 2].mean() - level):
+                best = lp
+        return best
+
     def _edge_set(self, f):
         return {frozenset(e) for lp in self._open(f) for e in zip(lp, lp[1:] + lp[:1])}
 
@@ -587,6 +661,8 @@ class _Work:
         if len(chosen) == 2:  # loose scraps of the old wall
             z = v[f][:, :, 2]
             drop |= inside & (z.min(1) >= zl) & (z.max(1) <= zh)
+        if through and self._remains(v, f, inside, drop, *((zl - 2, zh + 2) if len(chosen) == 2 else (-REACH, REACH))):
+            raise HoleError("A surface is still lying across the hole")
         old_z = v[f[drop]][:, :, 2] if drop.any() else np.zeros((1, 3))
         floor = None
         if len(chosen) == 1:  # a blind hole (rebuild its floor too) or a single sheet (tube open below)
@@ -602,6 +678,8 @@ class _Work:
             if down * (z1 - v[rim[2], 2]).min() < 0.1:
                 raise HoleError("This hole is too shallow for a wall")
         f = f[~drop]
+        if len(chosen) == 1 and not floor and self._other_rim(v, f, on, radius, chosen[0][1], z0) is not None:
+            raise HoleError("The surface on the other side does not reach the hole")
         rim_edges = {frozenset(x) for r in chosen for x in zip(r[2].tolist(), np.roll(r[2], -1).tolist())}
         extra = self._edge_set(f) - rim_edges
         if any(on[list(x)].any() for x in extra) or any(
@@ -687,6 +765,11 @@ class _Work:
         lone = len(chosen) == 1 and abs(chosen[0].turn) == 1
         if not lone:
             drop |= inside & (z.min(1) >= lo) & (z.max(1) <= hi)
+        if through:  # nothing may stay in the way, also what is attached somewhere else
+            ends = (lo - 2, hi + 2) if pairs else (-REACH, REACH)
+            hit = inside & (z.min(1) < ends[1]) & (z.max(1) > ends[0])
+            drop |= inside & np.isin(lab[f[:, 0]], np.unique(lab[f[hit].ravel()]))
+            lo, hi = min(lo, z[drop].min(initial=lo)), max(hi, z[drop].max(initial=hi))
         old = v[f[drop]] if drop.any() else np.zeros((1, 3, 3))
         out = np.flatnonzero(~inside)
         lab2 = pieces(f[out])[f[out][:, 0]]
@@ -729,7 +812,13 @@ class _Work:
             edge = v[single.ids, 2]
             z1 = float((edge.min() if down < 0 else edge.max()) + down * 0.5)
             z1 = min(z1, single.level - depth) if down < 0 else max(z1, single.level + depth)
+            far_rim = None if floor else self._other_rim(v, f, on, radius, single.turn, single.level)
             v, col, end = _ring(v, col, radius, z1, single.ids)
+            if far_rim is not None:  # bridge the gap to the surface on the other side
+                lp, a = _ordered(v, far_rim, -single.turn)
+                v[end[0], 2] = np.interp(end[1], a, v[lp, 2], period=2 * np.pi)
+                strip = np.array(_zip(end[0], end[1], lp, a), dtype=np.int64)
+                parts.append(strip if down < 0 else strip[:, ::-1])
             other = _Track.ring(v, end[0], radius, 1 if down < 0 else -1)
             pair = (other, single) if down < 0 else (single, other)
             v, col, w, high = _between(v, col, radius, *pair)
@@ -817,7 +906,7 @@ def _mend(mesh, hole, beside=1.5, size=2.5):
     for lp in trace_loops(open_edges(mesh.faces)):
         q = (mesh.vertices[lp] - hole.centre) @ F.T
         d = np.linalg.norm(q[:, :2], axis=1)
-        if d.min() > hole.radius + beside or d.max() < hole.radius - 0.01 or np.abs(q[:, 2]).min() > 8.0:
+        if d.min() > hole.radius + beside or d.max() < hole.radius - 0.01 or np.abs(q[:, 2]).min() > REACH:
             continue
         if loop_size(mesh.vertices, lp) < size and round(_turns(q)[0]) == 0:
             loops.append(lp)
@@ -855,7 +944,7 @@ def _smallest(mesh, hole, through, start, more, step):
     return None if first is None else round(first, 3)
 
 
-def has_floor(mesh: Mesh, hole: Hole, reach: float = 8.0) -> bool:
+def has_floor(mesh: Mesh, hole: Hole, reach: float = REACH) -> bool:
     """Something closes the hole: a surface lies across its axis on the way out at either end."""
     F = frame(hole.axis)
     v = (mesh.vertices - hole.centre) @ F.T

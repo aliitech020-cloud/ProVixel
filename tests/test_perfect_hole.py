@@ -165,3 +165,43 @@ def test_floor_is_opened_only_when_asked():
         assert info["through"] == through and _open_or_bad(out) == 0
     with pytest.raises(HoleError):
         make_perfect(blind, Hole(hole.centre, hole.axis, 1.3), False)
+
+
+def _stepped(n=120, wide=2.4, narrow=1.0, out=9.0):
+    """Plate with a wide hole above a narrow one: a shelf lies across the wide hole."""
+    from proview.perfect_hole import _refine
+
+    a = np.arange(n) * 2 * np.pi / n
+    prof = [(wide, 2), (wide, -1.2), (narrow, -1.2), (narrow, -2), (out, -2), (out, 2)]
+    V = np.vstack([np.column_stack([r * np.cos(a), r * np.sin(a), np.full(n, float(z))]) for r, z in prof])
+    i, j, F = np.arange(n), (np.arange(n) + 1) % n, []
+    for k in range(6):
+        p, q = k * n, (k + 1) % 6 * n
+        F += [np.column_stack([p + i, p + j, q + i]), np.column_stack([p + j, q + j, q + i])]
+    m = Mesh(V, np.vstack(F))
+    if m.face_normals()[m.face_centroids()[:, 2] > 1.99][:, 2].mean() < 0:
+        m = Mesh(V, m.faces[:, ::-1])
+    v, _c, f = _refine(m.vertices, None, m.faces, 2.6, 0.35)
+    return Mesh(v, f)
+
+
+@pytest.mark.parametrize("case", ["closed", "large-triangles", "torn", "very-torn", "slit", "loose-shelf"])
+def test_nothing_stays_across_the_hole(case):
+    """Cutting right through leaves no skin inside, also where the far side is torn."""
+    from proview.perfect_hole import _axis_range
+
+    mesh = _stepped() if case != "large-triangles" else _stepped(8, out=30.0)
+    c = mesh.face_centroids()
+    r = np.linalg.norm(c[:, :2], axis=1)
+    low, dice = c[:, 2] < -1.99, np.random.default_rng(0).random(len(c))
+    gone = {"torn": low & (r > 2.2) & (r < 4) & (dice < 0.05), "very-torn": low & (r > 2.2) & (r < 4) & (dice < 0.3),
+            "slit": low & (r > 2.2) & (np.abs(np.arctan2(c[:, 1], c[:, 0])) < 0.2),
+            "loose-shelf": low & (r > 2.45) & (r < 2.9)}.get(case)
+    if gone is not None:
+        mesh = mesh.remove_faces(gone)
+    out, info = make_perfect(mesh, Hole(np.zeros(3), np.array([0, 0, 1.0]), 2.5), through=True)
+    across = _axis_range(out.vertices[out.faces][:, :, :2])[0] < 2.5 * 0.98
+    assert not across.any()
+    assert not boundary_loops(out.faces)
+    if case not in ("torn", "very-torn"):
+        assert _open_or_bad(out) == 0 and not len(intersecting_faces(out))
