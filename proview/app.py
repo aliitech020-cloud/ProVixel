@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import gc
 import os
+import re
 import sys
 
 import numpy as np
@@ -449,11 +450,13 @@ class MainWindow(QMainWindow):
                   for m in parts if len(m.selection) == m.mesh.n_faces and m.selection.any()]
         region = np.vstack(region) if region else None
         only_selected = region is not None
+        names = " + ".join(m.name for m in parts)
+        name = None
         if fuse is None:
-            choice = self._ask_merge_mode(region is not None)
+            choice = self._ask_merge_mode(region is not None, names if len(names) < 60 else f"{len(parts)} models")
             if choice is None:
                 return
-            fuse, gap, only_selected = choice
+            fuse, gap, only_selected, name = choice
         self.cut.cancel()
         self.align.stop_picking()
         for m in parts:
@@ -473,9 +476,9 @@ class MainWindow(QMainWindow):
                 QApplication.restoreOverrideCursor()
         else:
             mesh = merge_meshes(meshes, [m.color for m in parts])
-        names = " + ".join(m.name for m in parts)
-        label = "Fused" if fuse else "Merged"
-        name = f"{label} - " + names if len(names) < 60 else f"{label} ({len(parts)} models)"
+        if not name:  # nothing typed
+            label = "Fused" if fuse else "Merged"
+            name = f"{label} - " + names if len(names) < 60 else f"{label} ({len(parts)} models)"
         for m in parts:
             m.set_visible(False)
         first = parts[0]
@@ -493,14 +496,37 @@ class MainWindow(QMainWindow):
         else:
             self.statusBar().showMessage(tr("merge_done", n=len(parts), faces=mesh.n_faces))
 
-    def _ask_merge_mode(self, has_selection=False):
-        """(fuse, gap, only selected edges) or None when cancelled. The choice is remembered."""
-        from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QLabel,
+    def rename_model(self, model):
+        from PySide6.QtWidgets import QInputDialog
+
+        text, ok = QInputDialog.getText(self, tr("rename_model"), tr("model_name"), text=model.name)
+        if ok:
+            self.set_model_name(model, text)
+
+    def set_model_name(self, model, text):
+        text = " ".join(text.split())
+        if not text or text == model.name:
+            return
+        model.name = text
+        self._case_touch("Rename model")
+        self.panel.refresh_rows()
+        self._models_changed()
+
+    def _ask_merge_mode(self, has_selection=False, names=""):
+        """(fuse, gap, only selected edges, name) or None when cancelled. The choice is remembered, not the name."""
+        from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QLabel, QLineEdit,
                                        QRadioButton, QVBoxLayout)
 
         dlg = QDialog(self)
         dlg.setWindowTitle(tr("merge"))
         lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel(tr("merge_name")))
+        name = QLineEdit()
+        name.setObjectName("mergeName")
+        name.setPlaceholderText(names)
+        name.setClearButtonEnabled(True)
+        lay.addWidget(name)
+        lay.addSpacing(6)
         r_combine = QRadioButton(tr("merge_combine"))
         r_fuse = QRadioButton(tr("merge_fuse"))
         lay.addWidget(r_combine)
@@ -538,11 +564,12 @@ class MainWindow(QMainWindow):
         buttons.rejected.connect(lambda: dlg.reject())
         lay.addWidget(buttons)
         dlg.setMinimumWidth(380)
+        name.setFocus()
         if dlg.exec() != QDialog.Accepted:
             return None
         self.settings.setValue("merge_fuse", "true" if r_fuse.isChecked() else "false")
         self.settings.setValue("fuse_gap", gap.value())
-        return r_fuse.isChecked(), gap.value(), only_sel.isChecked()
+        return r_fuse.isChecked(), gap.value(), only_sel.isChecked(), " ".join(name.text().split())
 
     def _model_selected(self, row):
         m = self.active_model()
@@ -633,6 +660,7 @@ class MainWindow(QMainWindow):
 
     # ============================================================ saving
     def _ask_save_path(self, default_name, colored=False):
+        default_name = re.sub(r'[\\/:*?"<>|]', "-", default_name).strip(" .") or "model"  # a typed name may hold these
         start = os.path.join(self._last_dir or "", default_name + (".ply" if colored else ".stl"))
         filt = tr("save_filter")
         if colored:  # offer PLY first so the scan colors are kept

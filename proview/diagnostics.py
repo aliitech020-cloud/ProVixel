@@ -542,6 +542,37 @@ def run_selftest(win, app, out_png: str) -> None:
         win.merge_models(fuse=False)
         win.model_list.selectAll()
         win.merge_models(fuse=True, gap=1.0)
+        from PySide6.QtCore import QEvent, QPointF, Qt, QTimer
+        from PySide6.QtGui import QMouseEvent
+        from PySide6.QtWidgets import QApplication, QDialog, QInputDialog, QLineEdit
+
+        def type_name():
+            dlg = QApplication.activeModalWidget()
+            dlg.findChild(QLineEdit, "mergeName").setText("  Ali  upper/1 ")
+            dlg.accept()
+
+        kept = [win.settings.value(k) for k in ("merge_fuse", "fuse_gap")]
+        win.settings.setValue("merge_fuse", "false")
+        win.model_list.selectAll()
+        QTimer.singleShot(0, type_name)
+        win.merge_models()
+        for k, old in zip(("merge_fuse", "fuse_gap"), kept):
+            win.settings.setValue(k, old) if old is not None else win.settings.remove(k)
+        named = win.viewer.models[-1]
+        assert named.name == "Ali upper/1", named.name
+
+        def rename():
+            dlg = QApplication.activeModalWidget()
+            assert isinstance(dlg, QInputDialog)
+            dlg.setTextValue("bridge 14-16")
+            dlg.done(QDialog.Accepted)
+
+        row = win.model_list.itemWidget(win.model_list.item(win.model_list.count() - 1))
+        QTimer.singleShot(0, rename)
+        at = QPointF(row.name.geometry().center())
+        QApplication.sendEvent(row.name, QMouseEvent(QEvent.MouseButtonDblClick, QPointF(3, 3), row.mapToGlobal(at),
+                                                     Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+        assert named.name == "bridge 14-16" and "bridge" in row.name.text(), named.name
         log("selftest: merge ok")
         # cases: save the scene as a case, change something, reopen, restore the first step
         import tempfile

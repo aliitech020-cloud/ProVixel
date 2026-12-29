@@ -127,7 +127,7 @@ class ModelRow(QWidget):
         fm = self.name.fontMetrics()
         self.name.setText(fm.elidedText(m.name, Qt.ElideMiddle, 120))
         self.mat_lbl.setText(self.mat_lbl.fontMetrics().elidedText(m.material, Qt.ElideRight, 92))
-        self.name.setToolTip(f"{m.name}\n{tr('material')}: {m.material}")
+        self.name.setToolTip(f"{m.name}\n{tr('material')}: {m.material}\n{tr('rename_tip')}")
         self.name.setStyleSheet("color:#e8eaee;" if m.visible else "color:#7d838e;")
         hr, hg, hb = _rgb(m.color, 1.08)
         dr, dg, db = _rgb(m.color, 0.55)
@@ -144,6 +144,9 @@ class ModelRow(QWidget):
             self.slider.setValue(value)
             self.slider.blockSignals(False)
         self.pct.setText(f"{self.slider.value()}%")
+
+    def mouseDoubleClickEvent(self, event):
+        self.panel.window_.rename_model(self.model)
 
     def _visible(self, on):
         self.model.set_visible(on)
