@@ -325,6 +325,7 @@ def _selftest_inspect(win):
     _selftest_triangles(win, model)
     _selftest_hole(win)
     _selftest_platform(win)
+    _selftest_part(win)
     win.a_inspect.setChecked(False)
     assert not ip.pins.actors and ip.tri._outline is None
 
@@ -398,6 +399,83 @@ def _selftest_platform(win):
     pb.stop()
     assert win.viewer.style.tool is None and pb._actor is None
     log("selftest: platform ok")
+
+
+def _selftest_part(win):
+    """Copy a scan body, place it on the remains of a second one, replace, undo."""
+    import numpy as np
+
+    from .mesh import Mesh
+    from .model import Model
+    from .selection import project
+
+    def body(at):
+        n = 90
+        a = np.arange(n) * 2 * np.pi / n
+        wall = np.min([d / np.maximum(np.cos(a - np.radians(t)), 0.15)
+                       for t, d in ((0, 2.6), (62, 2.2), (118, 2.3), (180, 1.5), (241, 2.35), (300, 2.1))], 0)
+        V = []
+        for s, z in [(max(k / 8, 0.01), 0.0) for k in range(9)] + [(1.0, -h) for h in np.arange(0.3, 5.1, 0.3)]:
+            x = s * wall * np.cos(a)
+            V.append(np.column_stack([x, s * wall * np.sin(a), z - 0.9 * np.clip(x - 0.4, 0, None) * (1 + z / 5)]))
+        for r in np.arange(0.4, 6, 0.4):
+            V.append(np.column_stack([(wall + r) * np.cos(a), (wall + r) * np.sin(a), np.full(n, -5 - 0.15 * r)]))
+        i, F = np.arange(n), []
+        j = (i + 1) % n
+        for k in range(len(V) - 1):
+            p, q = k * n, (k + 1) * n
+            F += [np.column_stack([p + i, q + i, p + j]), np.column_stack([p + j, q + i, q + j])]
+        return Mesh(np.vstack(V) + at, np.vstack(F))
+
+    at = np.array([16.0, 2, 1])
+    bad = body(at)
+    c = bad.face_centroids() - at
+    bad = bad.remove_faces((np.linalg.norm(c - [2, 1, -1], axis=1) < 1.8) | (np.linalg.norm(c - [0, -2, -3], axis=1) < 1.3))
+    models = []
+    for name, mesh in (("good body", body(np.zeros(3))), ("bad body", bad)):
+        win._add_model(Model(name, mesh))
+        models.append(win.viewer.models[-1])
+    win.model_list.clearSelection()
+    k = len(win.viewer.models)
+    for row in (k - 2, k - 1):
+        win.model_list.item(row).setSelected(True)
+    for mm in win.viewer.models:
+        mm.actor.SetVisibility(mm in models)
+    pb = win.inspect_panel.parts
+    ren = win.viewer.ren
+    cam = ren.GetActiveCamera()
+
+    def click(model, o):
+        mid = (model.matrix @ np.append(o + [0, 0, -2], 1))[:3]
+        cam.SetFocalPoint(*mid)
+        cam.SetPosition(*(mid + model.matrix[:3, :3] @ np.array([-35.0, 0, 50.0])))
+        cam.SetParallelScale(8)
+        win.viewer.render()
+        x, y = project(ren, (model.matrix @ np.append(o + [-1.5, 0, -2], 1))[None, :3])[0, :2]
+        pb.picker.on_press(x, y, False, False, 0)
+        pb.picker.on_release(x, y, False, False)
+
+    pb.copy_btn.setChecked(True)
+    click(models[0], np.zeros(3))
+    assert pb.platform is not None and 3.5 < pb.depth.value() < 5.6, pb.info.text()
+    pb.place_btn.setChecked(True)
+    click(models[1], at)
+    assert pb._target is not None and pb._target[2].covered > 0.8, pb.info.text()
+    F, centre = pb._source_pose()
+    seat = pb._seat()
+    err = np.abs(pb.platform.v @ seat.F + seat.centre - (pb.platform.v @ F + centre + at)).max()
+    assert err < 0.05, f"part: {err} mm off"
+    pb.fit_again()
+    old = models[1].mesh
+    pb.apply()
+    assert models[1].mesh is not old and "was replaced." in pb.info.text(), pb.info.text()
+    win.undo()
+    assert models[1].mesh.n_faces == old.n_faces
+    pb.stop()
+    assert win.viewer.style.tool is None and pb._actor is None
+    for mm in win.viewer.models:
+        mm.actor.SetVisibility(True)
+    log("selftest: part ok")
 
 
 def run_selftest(win, app, out_png: str) -> None:

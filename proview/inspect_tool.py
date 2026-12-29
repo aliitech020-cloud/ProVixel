@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 
 from .hole_tool import HoleBox
 from .inspect_mesh import KINDS, analyze, repair_all
+from .part_tool import PartBox
 from .platform_tool import PlatformBox
 from .triangle_tool import TriangleBox, fix_issue
 
@@ -152,8 +153,10 @@ class InspectPanel(QWidget):
         self.holes = HoleBox(viewer, get_models, push_undo, on_change, status, on_start=self._start_hole)
         lay.addWidget(self.holes)
         self.platforms = PlatformBox(viewer, get_models, push_undo, on_change, status, on_start=self._start_platform)
-        self.tri.on_start = lambda: (self.holes.stop(), self.platforms.stop())
         lay.addWidget(self.platforms)
+        self.parts = PartBox(viewer, get_models, push_undo, on_change, status, on_start=self._start_part)
+        lay.addWidget(self.parts)
+        self.tri.on_start = lambda: (self.holes.stop(), self.platforms.stop(), self.parts.stop())
         lay.addStretch(1)
 
     def set_active(self, on):
@@ -165,6 +168,7 @@ class InspectPanel(QWidget):
             self.tri.set_enabled(False)
             self.holes.stop()
             self.platforms.stop()
+            self.parts.stop()
 
     def forget(self, text):
         """Drop the results: no pins, empty list."""
@@ -184,6 +188,7 @@ class InspectPanel(QWidget):
             self.tri.model_changed()
             self.holes.refresh()
             self.platforms.refresh()
+            self.parts.refresh()
 
     def run(self):
         models = self.get_models()
@@ -252,11 +257,19 @@ class InspectPanel(QWidget):
     def _start_hole(self):
         self.tri.stop()
         self.platforms.stop()
+        self.parts.stop()
         self.pins.clear()  # they would hide the hole
 
     def _start_platform(self):
         self.tri.stop()
         self.holes.stop()
+        self.parts.stop()
+        self.pins.clear()
+
+    def _start_part(self):
+        self.tri.stop()
+        self.holes.stop()
+        self.platforms.stop()
         self.pins.clear()
 
     def fix_one(self):

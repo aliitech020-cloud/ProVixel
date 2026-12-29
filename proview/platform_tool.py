@@ -49,8 +49,19 @@ class _Clicks:
 
 
 class PlatformBox(QGroupBox):
+    TITLE = "Copy platform"
+    STEPS = (("1. Copy a seat", "Look into the good seat from outside, then click the wall of its hole or cone",
+              "Look into the good seat from outside and click its wall."),
+             ("2. Place on a hole", "Look into the damaged seat from outside, then click the wall of its hole or cone",
+              "Look into the seat to be replaced from outside and click its wall."))
+    SIZE = ("Copy diameter", 1.0, 16.0, 0.1, " mm", "How much around the hole is copied")
+    DEPTH = ("Copy depth", 0.2, 12.0, 0.1, " mm",
+             "How far down the hole is copied, measured from the place that was clicked")
+    REPLACE = ("3. Replace the old seat", "Cuts the old seat out and joins the copy in its place (Ctrl+Z undoes it)")
+    HINT = "Copy a good seat, then place it where a damaged one is."
+
     def __init__(self, viewer, get_models, push_undo, on_change, status, on_start=lambda: None, parent=None):
-        super().__init__("Copy platform", parent)
+        super().__init__(self.TITLE, parent)
         self.viewer = viewer
         self.get_models = get_models
         self.push_undo = push_undo
@@ -64,18 +75,15 @@ class PlatformBox(QGroupBox):
         self._actor = None
         lay = QVBoxLayout(self)
         grid = QGridLayout()
-        self.copy_btn = QPushButton("1. Copy a seat")
-        self.copy_btn.setToolTip("Look into the good seat from outside, then click the wall of its hole or cone")
-        self.place_btn = QPushButton("2. Place on a hole")
-        self.place_btn.setToolTip("Look into the damaged seat from outside, then click the wall of its hole or cone")
+        self.copy_btn, self.place_btn = (QPushButton(text) for text, _tip, _todo in self.STEPS)
         for i, b in enumerate((self.copy_btn, self.place_btn)):
+            b.setToolTip(self.STEPS[i][1])
             b.setCheckable(True)
             grid.addWidget(b, 0, i)
         self.copy_btn.toggled.connect(lambda on: self._toggle(self.copy_btn, self.place_btn, on))
         self.place_btn.toggled.connect(lambda on: self._toggle(self.place_btn, self.copy_btn, on))
-        self.size = self._spin(grid, 1, "Copy diameter", 1.0, 16.0, 0.1, " mm", "How much around the hole is copied")
-        self.depth = self._spin(grid, 2, "Copy depth", 0.2, 12.0, 0.1, " mm",
-                                "How far down the hole is copied, measured from the place that was clicked")
+        self.size = self._spin(grid, 1, *self.SIZE)
+        self.depth = self._spin(grid, 2, *self.DEPTH)
         self.lift = self._spin(grid, 3, "Move up / down", -3.0, 3.0, 0.01, " mm", "Corrects the height of the placed copy")
         self.turn = self._spin(grid, 4, "Turn", -180.0, 180.0, 1.0, " °", "Turns the placed copy about its axis")
         for w in (self.size, self.depth):
@@ -84,16 +92,20 @@ class PlatformBox(QGroupBox):
         for w in (self.lift, self.turn):
             w.valueChanged.connect(lambda _v: self._draw())
         lay.addLayout(grid)
-        self.apply_btn = QPushButton("3. Replace the old seat")
+        self._extra(lay)
+        self.apply_btn = QPushButton(self.REPLACE[0])
         self.apply_btn.setProperty("primary", True)
-        self.apply_btn.setToolTip("Cuts the old seat out and joins the copy in its place (Ctrl+Z undoes it)")
+        self.apply_btn.setToolTip(self.REPLACE[1])
         self.apply_btn.clicked.connect(lambda _=False: self.apply())
         lay.addWidget(self.apply_btn)
-        self.info = QLabel("Copy a good seat, then place it where a damaged one is.")
+        self.info = QLabel(self.HINT)
         self.info.setWordWrap(True)
         self.info.setStyleSheet("color:#8c929c; font-size:11px;")
         lay.addWidget(self.info)
         self._draw()
+
+    def _extra(self, lay):
+        """More controls above the last button."""
 
     def _spin(self, grid, row, text, lo, hi, step, suffix, tip):
         w = QDoubleSpinBox()
@@ -119,8 +131,7 @@ class PlatformBox(QGroupBox):
             self.on_start()
             self.viewer.style.tool = self.picker
             self._target = None
-            self.info.setText("Look into the good seat from outside and click its wall." if button is self.copy_btn
-                              else "Look into the seat to be replaced from outside and click its wall.")
+            self.info.setText(self.STEPS[0 if button is self.copy_btn else 1][2])
         elif not other.isChecked():
             if self.viewer.style.tool is self.picker:
                 self.viewer.style.tool = None
@@ -136,6 +147,10 @@ class PlatformBox(QGroupBox):
         if self._target and (self._target[0] not in self.get_models() or self._target[0].mesh is not self._target[1]):
             self._target = None
         self._draw()
+
+    def _source_pose(self):
+        h = self._source[1]
+        return frame(h.axis), h.centre
 
     def _seat(self):
         return self._target[2].moved(self.lift.value(), self.turn.value())
@@ -160,8 +175,8 @@ class PlatformBox(QGroupBox):
             s = self._seat()
             v = transform_points(self._target[0].matrix, self.platform.v @ s.F + s.centre)
         elif self.platform is not None and copying:
-            _mesh, h, M = self._source
-            v = transform_points(M, self.platform.v @ frame(h.axis) + h.centre)
+            F, centre = self._source_pose()
+            v = transform_points(self._source[2], self.platform.v @ F + centre)
         if v is not None:
             mp = vtkPolyDataMapper()
             mp.SetInputData(_polydata(v, self.platform.f))
@@ -192,7 +207,7 @@ class PlatformBox(QGroupBox):
         if isinstance(exc, ERRORS):
             self._say(f"{exc}.")
         else:
-            log(f"copy platform, {what}: " + traceback.format_exc())
+            log(f"{self.TITLE}, {what}: " + traceback.format_exc())
             self._say(f"Not possible here ({exc}). Nothing was changed.")
 
     # ------------------------------------------------------------ mouse
